@@ -1,5 +1,7 @@
+
 import type { Metadata } from "next";
 import "./globals.css";
+
 
 export const metadata: Metadata = {
   title: "Kerala car rentals, vacation and holidays | Taxi & Kerala Tours",
@@ -10,8 +12,8 @@ export const metadata: Metadata = {
     "Kochi airport taxi",
     "Kerala taxi service",
     "Munnar tour",
-    "Alleppey houseboat trip"
-  ]
+    "Alleppey houseboat trip",
+  ],
 };
 
 export default function RootLayout({
@@ -19,7 +21,10 @@ export default function RootLayout({
 }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body>
+        {children}
+        
+      </body>
     </html>
   );
 }

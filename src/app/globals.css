@@ -2135,3 +2135,543 @@ input[type="date"] {
   line-height: normal;
   display: block;
 }
+
+
+.booking-reference-result {
+  margin-top: 18px;
+  padding: 20px;
+  border: 1px solid #b8d9c6;
+  border-radius: 14px;
+  background: #f0f8f2;
+  text-align: center;
+}
+
+.booking-reference-result span {
+  display: block;
+  margin-bottom: 8px;
+  color: #176b4d;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.booking-reference-result strong {
+  display: block;
+  color: #104c38;
+  font-size: 23px;
+  letter-spacing: 1px;
+}
+
+.booking-reference-result p {
+  margin: 10px 0 0;
+  color: #52665b;
+  font-size: 13px;
+}
+
+/* Customer Reviews Section */
+
+.reviews-section {
+  background: #f7f8f2;
+}
+
+.reviews-empty-card {
+  max-width: 760px;
+  margin: 35px auto 0;
+  padding: 55px 35px;
+  text-align: center;
+  background: #ffffff;
+  border: 1px solid #e4e9df;
+  border-radius: 18px;
+}
+
+.reviews-stars {
+  display: flex;
+  justify-content: center;
+  gap: 9px;
+  margin-bottom: 24px;
+  color: #d5a43b;
+}
+
+.reviews-empty-card h3 {
+  margin-bottom: 15px;
+  color: #132d27;
+  font-size: 25px;
+}
+
+.reviews-empty-card p {
+  max-width: 570px;
+  margin: 0 auto 16px;
+  color: #63746d;
+  line-height: 1.8;
+}
+
+.reviews-empty-card .reviews-invitation {
+  margin-bottom: 25px;
+  color: #176b4d;
+  font-weight: 600;
+}
+
+@media (max-width: 600px) {
+  .reviews-empty-card {
+    padding: 38px 20px;
+  }
+
+  .reviews-empty-card h3 {
+    font-size: 21px;
+  }
+}
+
+/* Customer Travel Stories */
+
+.reviews-section {
+  background: #f7f8f2;
+}
+
+.reviews-section .section-head > div > p {
+  max-width: 540px;
+  margin-top: 14px;
+  color: #63746d;
+  line-height: 1.8;
+}
+
+.reviews-sample-note {
+  max-width: 760px;
+  margin: 0 auto 25px;
+  padding: 12px 16px;
+  text-align: center;
+  color: #63746d;
+  background: #edf1e9;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.reviews-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px;
+}
+
+.review-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 28px 24px;
+  background: #ffffff;
+  border: 1px solid #e4e9df;
+  border-radius: 16px;
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+}
+
+.review-card:hover {
+  transform: translateY(-5px);
+  box-shadow: 0 12px 30px rgba(19, 45, 39, 0.08);
+}
+
+.review-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 24px;
+}
+
+.review-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 43px;
+  height: 43px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: #e8f0e9;
+  color: #176b4d;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.review-destination {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #63746d;
+  font-size: 13px;
+}
+
+.review-quote-icon {
+  color: #d5a43b;
+  margin-bottom: 12px;
+}
+
+.review-card h3 {
+  margin-bottom: 13px;
+  color: #132d27;
+  font-size: 20px;
+  line-height: 1.4;
+}
+
+.review-text {
+  flex: 1;
+  margin-bottom: 24px;
+  color: #63746d;
+  font-size: 14px;
+  line-height: 1.85;
+}
+
+.review-card-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-top: 16px;
+  border-top: 1px solid #edf0eb;
+  color: #176b4d;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sample-label {
+  width: fit-content;
+  padding: 4px 9px;
+  border-radius: 20px;
+  background: #f1f2ee;
+  color: #63746d;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.reviews-bottom {
+  margin-top: 35px;
+  text-align: center;
+}
+
+.reviews-bottom p {
+  margin-bottom: 20px;
+  color: #63746d;
+  line-height: 1.7;
+}
+
+@media (max-width: 900px) {
+  .reviews-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .reviews-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .review-card {
+    padding: 24px 20px;
+  }
+
+  .review-card h3 {
+    font-size: 19px;
+  }
+}
+
+/* Customer Travel Stories */
+
+.reviews-section {
+  background: #f7f8f2;
+}
+
+.reviews-section .section-head > div > p {
+  max-width: 540px;
+  margin-top: 14px;
+  color: #63746d;
+  line-height: 1.8;
+}
+
+.reviews-sample-note {
+  max-width: 760px;
+  margin: 0 auto 25px;
+  padding: 12px 16px;
+  text-align: center;
+  color: #63746d;
+  background: #edf1e9;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.reviews-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px;
+}
+
+.review-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 28px 24px;
+  background: #ffffff;
+  border: 1px solid #e4e9df;
+  border-radius: 16px;
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+}
+
+.review-card:hover {
+  transform: translateY(-5px);
+  box-shadow: 0 12px 30px rgba(19, 45, 39, 0.08);
+}
+
+.review-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 24px;
+}
+
+.review-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 43px;
+  height: 43px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: #e8f0e9;
+  color: #176b4d;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.review-destination {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #63746d;
+  font-size: 13px;
+}
+
+.review-stars {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 18px;
+  color: #e5a928;
+}
+
+.review-quote-icon {
+  color: #d5a43b;
+  margin-bottom: 12px;
+}
+
+.review-card h3 {
+  margin-bottom: 13px;
+  color: #132d27;
+  font-size: 20px;
+  line-height: 1.4;
+}
+
+.review-text {
+  flex: 1;
+  margin-bottom: 24px;
+  color: #63746d;
+  font-size: 14px;
+  line-height: 1.85;
+}
+
+.review-card-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-top: 16px;
+  border-top: 1px solid #edf0eb;
+  color: #176b4d;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.review-card-bottom strong {
+  color: #132d27;
+  font-size: 16px;
+}
+
+.review-card-bottom > span:not(.sample-label) {
+  color: #63746d;
+  font-weight: 400;
+}
+
+.sample-label {
+  width: fit-content;
+  padding: 4px 9px;
+  border-radius: 20px;
+  background: #f1f2ee;
+  color: #63746d;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.reviews-bottom {
+  margin-top: 35px;
+  text-align: center;
+}
+
+.reviews-bottom p {
+  margin-bottom: 20px;
+  color: #63746d;
+  line-height: 1.7;
+}
+
+@media (max-width: 900px) {
+  .reviews-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .reviews-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .review-card {
+    padding: 24px 20px;
+  }
+
+  .review-card h3 {
+    font-size: 19px;
+  }
+}
+
+
+/* =========================================
+   HEADER - MOVE ONLY BRAND TO THE LEFT
+========================================= */
+
+@media (min-width: 701px) {
+  .site-header .container.nav {
+    width: min(1160px, calc(100% - 40px));
+    max-width: 1160px;
+    margin-left: auto;
+    margin-right: auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 24px;
+  }
+
+  /* ONLY move the logo and brand text */
+  .site-header .brand {
+    position: relative;
+    left: -110px;
+    flex-shrink: 0;
+    white-space: nowrap;
+    transform: none;
+    margin-right: 0;
+  }
+
+  /* Keep navigation in its original position */
+  .site-header .desktop-nav {
+    display: flex;
+    align-items: center;
+    gap: 29px;
+    transform: none;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  /* Keep booking button in its original position */
+  .site-header .nav-cta {
+    flex-shrink: 0;
+    white-space: nowrap;
+    margin-left: 0;
+  }
+}
+
+/* Floating WhatsApp Support */
+
+.floating-whatsapp {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 9999;
+
+  display: flex;
+  align-items: center;
+  gap: 10px;
+
+  text-decoration: none;
+
+  transition:
+    transform 0.2s ease,
+    filter 0.2s ease;
+}
+
+.floating-whatsapp:hover {
+  transform: translateY(-3px);
+  filter: brightness(1.04);
+}
+
+.floating-whatsapp-label {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+
+  padding: 9px 14px;
+  border-radius: 12px;
+
+  background: #ffffff;
+  color: #132d27;
+
+  box-shadow: 0 8px 24px rgba(19, 45, 39, 0.16);
+
+  line-height: 1.2;
+}
+
+.floating-whatsapp-label strong {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.floating-whatsapp-label small {
+  margin-top: 3px;
+  font-size: 11px;
+  color: #63746d;
+}
+
+.floating-whatsapp-icon {
+  width: 58px;
+  height: 58px;
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  border-radius: 50%;
+
+  background: #25d366;
+  color: #ffffff;
+
+  box-shadow: 0 8px 24px rgba(37, 211, 102, 0.35);
+
+  animation: floating-whatsapp-pulse 2.8s ease-in-out infinite;
+}
+
+@keyframes floating-whatsapp-pulse {
+  0%,
+  100% {
+    box-shadow: 0 8px 24px rgba(37, 211, 102, 0.35);
+  }
+
+  50% {
+    box-shadow: 0 8px 30px rgba(37, 211, 102, 0.55);
+  }
+}
+
+@media (max-width: 640px) {
+  .floating-whatsapp {
+    right: 16px;
+    bottom: 16px;
+  }
+
+  .floating-whatsapp-label {
+    display: none;
+  }
+
+  .floating-whatsapp-icon {
+    width: 56px;
+    height: 56px;
+  }
+}

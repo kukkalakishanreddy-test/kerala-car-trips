@@ -8,8 +8,10 @@ import {
   MessageCircle,
   RefreshCw,
   Send,
+  Luggage,
+  Users,
+  CarFront,
 } from "lucide-react";
-import { supabase } from "@/lib/supabase";
 
 type FormValues = {
   name: string;
@@ -18,6 +20,9 @@ type FormValues = {
   toDate: string;
   travellers: string;
   tripType: string;
+  checkedBags: string;
+  carryOnBags: string;
+  backpacks: string;
   notes: string;
 };
 
@@ -40,6 +45,9 @@ const initial: FormValues = {
   toDate: "",
   travellers: "2",
   tripType: "Kerala grand scenic circuit",
+  checkedBags: "2",
+  carryOnBags: "1",
+  backpacks: "3",
   notes: "",
 };
 
@@ -76,9 +84,45 @@ export default function BookingForm() {
 
   const isCircuit = values.tripType === "Kerala grand scenic circuit";
 
-  const displayedDestination = isCircuit
-    ? CIRCUIT_DESTINATION
-    : KOCHI_DESTINATION;
+  // ---------------------------------------------------------
+  // LUGGAGE / VEHICLE RECOMMENDATION
+  // ---------------------------------------------------------
+
+  const passengers = Number(values.travellers);
+  const checkedBags = Number(values.checkedBags);
+  const carryOnBags = Number(values.carryOnBags);
+  const backpacks = Number(values.backpacks);
+
+  const dzireEligible =
+    passengers >= 1 &&
+    passengers <= 4 &&
+    checkedBags <= 2 &&
+    carryOnBags <= 1 &&
+    backpacks <= 4;
+
+  const luggageExceedsDzire =
+    checkedBags > 2 || carryOnBags > 1 || backpacks > 4;
+
+  const recommendedVehicle = dzireEligible
+    ? "Maruti Suzuki Dzire"
+    : passengers <= 7
+      ? "Toyota Innova"
+      : "Larger vehicle required";
+
+  const recommendedVehicleImage =
+    passengers > 7
+      ? null
+      : dzireEligible
+        ? "/images/dzire.jpg"
+        : "/images/innova.jpg";
+
+  const luggageSummary = [
+    `Passengers: ${passengers}`,
+    `Checked bags: ${checkedBags} (158 cm each)`,
+    `Carry-on bags: ${carryOnBags} (115 cm)`,
+    `Backpacks: ${backpacks}`,
+    `Recommended vehicle: ${recommendedVehicle}`,
+  ].join("\n");
 
   const set = (key: keyof FormValues, value: string) => {
     setValues((v) => ({ ...v, [key]: value }));
@@ -87,7 +131,6 @@ export default function BookingForm() {
   const handleFromDateChange = (value: string) => {
     set("fromDate", value);
 
-    // Clear the end date if it is now before the selected start date.
     if (values.toDate && value && values.toDate < value) {
       setValues((v) => ({
         ...v,
@@ -104,6 +147,14 @@ export default function BookingForm() {
     }));
   };
 
+  const displayedDestination = isCircuit
+    ? CIRCUIT_DESTINATION
+    : KOCHI_DESTINATION;
+
+  // ---------------------------------------------------------
+  // FARE CALCULATION
+  // ---------------------------------------------------------
+
   const estimate = useMemo(() => {
     if (!values.fromDate || !values.toDate) return null;
 
@@ -117,11 +168,8 @@ export default function BookingForm() {
     if (!Number.isFinite(diff) || diff < 0) return null;
 
     const isKochi = values.tripType === "Kochi local trip";
-
-    // Count both the starting date and ending date.
     const days = diff + 1;
 
-    // Kerala Grand Scenic Circuit must be exactly four calendar days.
     if (!isKochi && days !== 4) return null;
 
     const ratePerDay = isKochi
@@ -142,6 +190,10 @@ export default function BookingForm() {
       total: base,
     };
   }, [values.fromDate, values.toDate, values.tripType]);
+
+  // ---------------------------------------------------------
+  // QUOTATION TEXT
+  // ---------------------------------------------------------
 
   const quotationText = () => {
     if (!estimate) return "";
@@ -164,10 +216,15 @@ export default function BookingForm() {
       `Estimated total: ₹${estimate.total.toLocaleString("en-IN")}`,
       `Travellers: ${values.travellers}`,
       `Trip type: ${values.tripType}`,
+      luggageSummary,
       `Additional details: ${values.notes || "None"}`,
       "Additional distance charges, if applicable, will be confirmed separately. Final fare is subject to operator confirmation.",
     ].join("\n");
   };
+
+  // ---------------------------------------------------------
+  // SEND QUOTATION TO CUSTOMER
+  // ---------------------------------------------------------
 
   async function sendItineraryToCustomer() {
     setMessage("");
@@ -219,11 +276,9 @@ export default function BookingForm() {
           name: values.name.trim(),
           pickup: BUSINESS_PICKUP,
           destination: displayedDestination,
-
           travelDate: `${formatDate(values.fromDate)} to ${formatDate(
             values.toDate
           )}`,
-
           itinerary: [
             `From Date: ${formatDate(values.fromDate)}`,
             `To Date: ${formatDate(values.toDate)}`,
@@ -231,13 +286,13 @@ export default function BookingForm() {
             `Travellers: ${values.travellers}`,
             `Trip type: ${values.tripType}`,
             `Route: ${BUSINESS_PICKUP} to ${displayedDestination}`,
+            luggageSummary,
             `${estimate.includedKmPerDay} km/day FREE`,
             `Additional distance charge: ₹${EXTRA_KM_RATE}/km beyond allowance`,
             `Daily rate: ₹${estimate.ratePerDay.toLocaleString("en-IN")}`,
             `Base fare: ₹${estimate.base.toLocaleString("en-IN")}`,
             `Additional requests: ${values.notes.trim() || "None"}`,
           ].join("\n"),
-
           total: `₹${estimate.total.toLocaleString("en-IN")}`,
         }),
       });
@@ -245,15 +300,14 @@ export default function BookingForm() {
       const result = await response.json();
 
       if (!response.ok) {
-        throw new Error(
-          result.error || "Unable to send your quotation."
-        );
+        throw new Error(result.error || "Unable to send your quotation.");
       }
 
       setStatus("success");
       setMessage(
         "WhatsApp accepted your quotation for delivery. Please check the customer's WhatsApp account. Delivery confirmation may take a moment."
       );
+
       setShowQuotation(true);
     } catch (error) {
       setStatus("error");
@@ -264,6 +318,10 @@ export default function BookingForm() {
       );
     }
   }
+
+  // ---------------------------------------------------------
+  // REFRESH FARE
+  // ---------------------------------------------------------
 
   function checkFreshFare() {
     if (!estimate) {
@@ -283,6 +341,10 @@ export default function BookingForm() {
         : "Fare recalculated using your latest travel dates and trip type."
     );
   }
+
+  // ---------------------------------------------------------
+  // SUBMIT ENQUIRY
+  // ---------------------------------------------------------
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -331,56 +393,115 @@ export default function BookingForm() {
       `Estimated fare: ₹${estimate.total.toLocaleString("en-IN")}`,
       `${estimate.includedKmPerDay} km/day FREE`,
       `Additional distance charge: ₹${EXTRA_KM_RATE}/km beyond allowance`,
+      luggageSummary,
     ]
       .filter(Boolean)
       .join("\n");
 
-    if (supabase) {
-      const { error } = await supabase
-        .from("booking_enquiries")
-        .insert({
+    try {
+      const response = await fetch("/api/booking-enquiries", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
           name: values.name.trim(),
           phone: values.phone.trim(),
           pickup: BUSINESS_PICKUP,
           destination: displayedDestination,
-          travel_date: values.fromDate || null,
+          travelDate: values.fromDate || null,
           travellers: Number(values.travellers),
-          trip_type: values.tripType,
+          tripType: values.tripType,
           notes: enquiryNotes,
-        });
+        }),
+      });
 
-      if (error) {
-        whatsappWindow.close();
-        setStatus("error");
-        setMessage(
-          "We couldn't save your enquiry. Please try again or contact us on WhatsApp."
-        );
-        return;
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || "Unable to save your enquiry.");
       }
+
+      const text = [
+        "NEW TRIP ENQUIRY - PLEASE CHECK AVAILABILITY",
+        "",
+        quotationText(),
+        "",
+        "Please contact the customer to confirm availability and the final fare. This is an enquiry, not a confirmed booking.",
+      ].join("\n");
+
+      whatsappWindow.opener = null;
+
+      whatsappWindow.location.href = `https://wa.me/${number}?text=${encodeURIComponent(
+        text
+      )}`;
+
+      setStatus("success");
+      setMessage(
+        "Your enquiry has been saved successfully. WhatsApp has opened with the enquiry details. Please press Send."
+      );
+    } catch (error) {
+      whatsappWindow.close();
+
+      setStatus("error");
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Unable to save your enquiry. Please try again."
+      );
     }
-
-    const text = [
-      "NEW TRIP ENQUIRY - PLEASE CHECK AVAILABILITY",
-      "",
-      quotationText(),
-      "",
-      "Please contact the customer to confirm availability and the final fare. This is an enquiry, not a confirmed booking.",
-    ].join("\n");
-
-    whatsappWindow.opener = null;
-
-    whatsappWindow.location.href = `https://wa.me/${number}?text=${encodeURIComponent(
-      text
-    )}`;
-
-    setStatus("success");
-
-    setMessage(
-      supabase
-        ? "Your enquiry has been saved. WhatsApp has opened with the details for our team; please press Send."
-        : "WhatsApp has opened with your enquiry addressed to the business number. Please press Send in WhatsApp to deliver it."
-    );
   }
+
+  // ---------------------------------------------------------
+  // VEHICLE IMAGE STYLE
+  // ---------------------------------------------------------
+
+ const vehicleImageStyle = {
+  display: "block",
+  width: "100%",
+  height: "220px",
+  objectFit: "contain" as const,
+  objectPosition: "center",
+  borderRadius: "12px",
+  background: "transparent",
+};
+
+  // ---------------------------------------------------------
+  // VEHICLE IMAGE ELEMENT
+  // ---------------------------------------------------------
+
+  const vehicleImage = recommendedVehicleImage ? (
+    <div
+      style={{
+        width: "100%",
+        marginBottom: "16px",
+        overflow: "hidden",
+        borderRadius: "12px",
+        background: "#ffffff",
+      }}
+    >
+      <img
+        key={recommendedVehicleImage}
+        src={recommendedVehicleImage}
+        alt={recommendedVehicle}
+        width={900}
+        height={500}
+        loading="eager"
+        onError={(e) => {
+          console.error(
+            "Vehicle image failed to load:",
+            recommendedVehicleImage
+          );
+          e.currentTarget.style.display = "none";
+        }}
+        style={vehicleImageStyle}
+      />
+    </div>
+  ) : null;
+
+  // ---------------------------------------------------------
+  // PAGE UI
+  // ---------------------------------------------------------
 
   return (
     <form className="booking-form card" onSubmit={submit}>
@@ -428,6 +549,60 @@ export default function BookingForm() {
                 {values.travellers} · {values.tripType}
               </strong>
             </div>
+          </div>
+
+          {/* VEHICLE RECOMMENDATION IN QUOTATION */}
+
+          <div
+            style={{
+              marginTop: "18px",
+              padding: "18px",
+              borderRadius: "14px",
+              background: dzireEligible ? "#edf7ef" : "#fff6e8",
+              border: dzireEligible
+                ? "1px solid #c6e2cc"
+                : "1px solid #efd5ae",
+            }}
+          >
+            {vehicleImage}
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "9px",
+                marginBottom: "9px",
+              }}
+            >
+              <CarFront
+                size={20}
+                color={dzireEligible ? "#287542" : "#b66b19"}
+              />
+
+              <strong>
+                Recommended vehicle: {recommendedVehicle}
+              </strong>
+            </div>
+
+            <div
+              style={{
+                fontSize: "13px",
+                lineHeight: 1.8,
+                color: "#526056",
+              }}
+            >
+              <div>Passengers: {passengers}</div>
+              <div>Checked bags: {checkedBags} × 158 cm</div>
+              <div>Carry-on bags: {carryOnBags} × 115 cm</div>
+              <div>Backpacks: {backpacks}</div>
+            </div>
+
+            {passengers > 7 && (
+              <p style={{ fontSize: "13px", color: "#8b541b" }}>
+                More than 7 passengers require a larger vehicle. Please contact
+                us for confirmation.
+              </p>
+            )}
           </div>
 
           <div className="quotation-breakdown">
@@ -478,8 +653,9 @@ export default function BookingForm() {
             Your daily fare includes 130 km of travel per day at no extra
             distance charge. Additional distance beyond the included allowance
             is charged at ₹17/km and will be confirmed separately. Tolls,
-            parking, permits and other applicable charges are extra. This is
-            an indicative estimate and does not confirm a booking.
+            parking, permits and other applicable charges are extra. Vehicle
+            recommendation is based on the luggage and passenger information
+            provided and remains subject to final operator confirmation.
           </p>
 
           <button
@@ -498,6 +674,7 @@ export default function BookingForm() {
         <>
           <div className="form-heading">
             <span className="form-step">01</span>
+
             <div>
               <h3>Plan your trip</h3>
               <p>
@@ -509,6 +686,7 @@ export default function BookingForm() {
           <div className="form-grid">
             <div className="form-field">
               <label htmlFor="name">YOUR NAME *</label>
+
               <input
                 id="name"
                 required
@@ -521,6 +699,7 @@ export default function BookingForm() {
 
             <div className="form-field">
               <label htmlFor="phone">YOUR MOBILE / WHATSAPP *</label>
+
               <input
                 id="phone"
                 required
@@ -542,7 +721,10 @@ export default function BookingForm() {
                 value={values.tripType}
                 onChange={(e) => handleTripTypeChange(e.target.value)}
               >
-                <option value="Kochi local trip">Kochi local trip</option>
+                <option value="Kochi local trip">
+                  Kochi local trip
+                </option>
+
                 <option value="Kerala grand scenic circuit">
                   Kerala grand scenic circuit
                 </option>
@@ -563,6 +745,72 @@ export default function BookingForm() {
                   </option>
                 ))}
               </select>
+            </div>
+
+            {/* CHECKED BAGS */}
+
+            <div className="form-field">
+              <label htmlFor="checkedBags">CHECKED BAGS</label>
+
+              <select
+                id="checkedBags"
+                value={values.checkedBags}
+                onChange={(e) => set("checkedBags", e.target.value)}
+              >
+                {[0, 1, 2, 3, 4, 5].map((n) => (
+                  <option key={n} value={n}>
+                    {n} {n === 1 ? "bag" : "bags"} · 158 cm each
+                  </option>
+                ))}
+              </select>
+
+              <small>
+                Dzire limit: maximum 2 checked bags, 158 cm each.
+              </small>
+            </div>
+
+            {/* CARRY-ON */}
+
+            <div className="form-field">
+              <label htmlFor="carryOnBags">CARRY-ON BAGS</label>
+
+              <select
+                id="carryOnBags"
+                value={values.carryOnBags}
+                onChange={(e) => set("carryOnBags", e.target.value)}
+              >
+                {[0, 1, 2, 3].map((n) => (
+                  <option key={n} value={n}>
+                    {n} {n === 1 ? "bag" : "bags"} · 115 cm each
+                  </option>
+                ))}
+              </select>
+
+              <small>
+                Dzire limit: maximum 1 carry-on bag, 115 cm.
+              </small>
+            </div>
+
+            {/* BACKPACKS */}
+
+            <div className="form-field">
+              <label htmlFor="backpacks">BACKPACKS</label>
+
+              <select
+                id="backpacks"
+                value={values.backpacks}
+                onChange={(e) => set("backpacks", e.target.value)}
+              >
+                {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                  <option key={n} value={n}>
+                    {n} {n === 1 ? "backpack" : "backpacks"}
+                  </option>
+                ))}
+              </select>
+
+              <small>
+                Dzire limit: maximum 4 backpacks.
+              </small>
             </div>
 
             <div className="form-field">
@@ -605,10 +853,205 @@ export default function BookingForm() {
                 rows={2}
                 value={values.notes}
                 onChange={(e) => set("notes", e.target.value)}
-                placeholder="Places you want to visit, luggage or other requests..."
+                placeholder="Places you want to visit or other requests..."
               />
             </div>
           </div>
+
+          {/* AUTOMATIC VEHICLE RECOMMENDATION */}
+
+          <div
+            style={{
+              marginTop: "22px",
+              padding: "20px",
+              borderRadius: "16px",
+              background: dzireEligible ? "#edf7ef" : "#fff6e8",
+              border: dzireEligible
+                ? "1px solid #c7e2ce"
+                : "1px solid #efd6af",
+            }}
+          >
+            {vehicleImage}
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "10px",
+                marginBottom: "12px",
+              }}
+            >
+              {dzireEligible ? (
+                <CheckCircle2 size={25} color="#27743f" />
+              ) : (
+                <CarFront size={25} color="#b56a18" />
+              )}
+
+              <div>
+                <span
+                  style={{
+                    display: "block",
+                    fontSize: "11px",
+                    fontWeight: 800,
+                    letterSpacing: "0.08em",
+                    color: dzireEligible ? "#438052" : "#a56320",
+                    marginBottom: "3px",
+                  }}
+                >
+                  VEHICLE RECOMMENDATION
+                </span>
+
+                <strong
+                  style={{
+                    display: "block",
+                    fontSize: "19px",
+                    color: dzireEligible ? "#245f36" : "#8b541b",
+                  }}
+                >
+                  {recommendedVehicle}
+                </strong>
+              </div>
+            </div>
+
+            {dzireEligible ? (
+              <p
+                style={{
+                  margin: "0 0 15px",
+                  fontSize: "13px",
+                  lineHeight: 1.65,
+                  color: "#4e6654",
+                }}
+              >
+                Your passenger and luggage requirements are within the
+                configured Maruti Suzuki Dzire limit.
+              </p>
+            ) : luggageExceedsDzire && passengers <= 7 ? (
+              <p
+                style={{
+                  margin: "0 0 15px",
+                  fontSize: "13px",
+                  lineHeight: 1.65,
+                  color: "#76552e",
+                }}
+              >
+                Your luggage exceeds the configured Dzire allowance. A Toyota
+                Innova is recommended, subject to final luggage-space
+                confirmation.
+              </p>
+            ) : passengers > 7 ? (
+              <p
+                style={{
+                  margin: "0 0 15px",
+                  fontSize: "13px",
+                  lineHeight: 1.65,
+                  color: "#76552e",
+                }}
+              >
+                More than 7 passengers are travelling. A larger vehicle must
+                be arranged. Please contact us for confirmation.
+              </p>
+            ) : (
+              <p
+                style={{
+                  margin: "0 0 15px",
+                  fontSize: "13px",
+                  lineHeight: 1.65,
+                  color: "#76552e",
+                }}
+              >
+                More than 4 passengers are travelling, so the Dzire is not
+                suitable. A Toyota Innova is recommended for up to 7 passengers,
+                subject to luggage confirmation.
+              </p>
+            )}
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                gap: "9px",
+                paddingTop: "14px",
+                borderTop: "1px solid rgba(70,90,70,0.14)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "7px",
+                  fontSize: "12px",
+                  color: "#53635a",
+                }}
+              >
+                <Users size={15} />
+                <span>
+                  <strong>{passengers}</strong> passenger
+                  {passengers === 1 ? "" : "s"}
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "7px",
+                  fontSize: "12px",
+                  color: "#53635a",
+                }}
+              >
+                <Luggage size={15} />
+                <span>
+                  <strong>{checkedBags}</strong> checked · 158 cm
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "7px",
+                  fontSize: "12px",
+                  color: "#53635a",
+                }}
+              >
+                <Luggage size={15} />
+                <span>
+                  <strong>{carryOnBags}</strong> carry-on · 115 cm
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "7px",
+                  fontSize: "12px",
+                  color: "#53635a",
+                }}
+              >
+                <Luggage size={15} />
+                <span>
+                  <strong>{backpacks}</strong> backpacks
+                </span>
+              </div>
+            </div>
+
+            <small
+              style={{
+                display: "block",
+                marginTop: "13px",
+                color: "#68766d",
+                fontSize: "11px",
+                lineHeight: 1.5,
+              }}
+            >
+              Vehicle recommendation is based on the passenger and luggage
+              information entered. Final vehicle allocation is subject to
+              physical luggage fit and operator confirmation.
+            </small>
+          </div>
+
+          {/* FARE ESTIMATE */}
 
           <div className="fare-estimate" aria-live="polite">
             <div className="fare-estimate-head">
@@ -692,9 +1135,7 @@ export default function BookingForm() {
             type="submit"
             disabled={status === "sending"}
           >
-            <>
-              Send enquiry to our WhatsApp <ArrowRight size={17} />
-            </>
+            Send enquiry to our WhatsApp <ArrowRight size={17} />
           </button>
 
           {message && (
