@@ -404,6 +404,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // --------------------------------------------------
+    // CAPTURED PAYMENT: ENSURE BOTH RECORDS ARE PAID
+    // --------------------------------------------------
+
     if (paymentStatus === "captured") {
       const { data: paymentRequest, error: paymentRequestError } =
         await supabaseAdmin
@@ -421,7 +425,17 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      if (paymentRequest && paymentRequest.status === "pending") {
+      if (!paymentRequest) {
+        console.error("Payment request not found for captured transaction.");
+
+        return NextResponse.json(
+          { error: "Payment request not found." },
+          { status: 500 }
+        );
+      }
+
+      // Update the payment request if it is not already paid.
+      if (paymentRequest.status !== "paid") {
         const { error: requestUpdateError } = await supabaseAdmin
           .from("booking_payment_requests")
           .update({
@@ -438,23 +452,25 @@ export async function POST(request: NextRequest) {
             { status: 500 }
           );
         }
+      }
 
-        const { error: bookingUpdateError } = await supabaseAdmin
-          .from("booking_enquiries")
-          .update({
-            status: "Paid",
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", paymentRequest.booking_id);
+      // Always update the booking, even if the payment request
+      // was already marked as paid by an earlier attempt.
+      const { error: bookingUpdateError } = await supabaseAdmin
+        .from("booking_enquiries")
+        .update({
+          status: "Paid",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", paymentRequest.booking_id);
 
-        if (bookingUpdateError) {
-          console.error("Booking status update error:", bookingUpdateError);
+      if (bookingUpdateError) {
+        console.error("Booking status update error:", bookingUpdateError);
 
-          return NextResponse.json(
-            { error: "Unable to update booking status." },
-            { status: 500 }
-          );
-        }
+        return NextResponse.json(
+          { error: "Unable to update booking status." },
+          { status: 500 }
+        );
       }
     }
 

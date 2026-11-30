@@ -27,12 +27,7 @@ export async function POST(
     const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
     const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
 
-    if (
-      !supabaseUrl ||
-      !serviceKey ||
-      !razorpayKeyId ||
-      !razorpayKeySecret
-    ) {
+    if (!supabaseUrl || !serviceKey || !razorpayKeyId || !razorpayKeySecret) {
       return NextResponse.json(
         { error: "Payment server configuration is incomplete." },
         { status: 500 }
@@ -46,7 +41,6 @@ export async function POST(
       },
     });
 
-    // Retrieve the payment request using its private token.
     const { data: payment, error: paymentError } =
       await supabaseAdmin
         .from("booking_payment_requests")
@@ -58,7 +52,6 @@ export async function POST(
 
     if (paymentError) {
       console.error("Payment request lookup error:", paymentError);
-
       return NextResponse.json(
         { error: "Unable to retrieve payment request." },
         { status: 500 }
@@ -96,31 +89,93 @@ export async function POST(
       );
     }
 
-    // Convert the database amount into paise.
-    const amountInPaise = Math.round(
-      Number(payment.amount_due) * 100
-    );
+    const amountInPaise = Math.round(Number(payment.amount_due) * 100);
 
-    if (
-      !Number.isSafeInteger(amountInPaise) ||
-      amountInPaise <= 0
-    ) {
+    if (!Number.isSafeInteger(amountInPaise) || amountInPaise <= 0) {
       return NextResponse.json(
         { error: "Invalid payment amount." },
         { status: 400 }
       );
     }
 
-    // Initialize Razorpay on the server only.
     const razorpay = new Razorpay({
       key_id: razorpayKeyId,
       key_secret: razorpayKeySecret,
     });
 
-    // Create the order using the amount stored in Supabase.
+    // Check whether this payment request already has a Razorpay order.
+    const { data: existingTransaction, error: lookupError } =
+      await supabaseAdmin
+        .from("booking_payment_transactions")
+        .select(
+          "id, razorpay_order_id, amount, currency, payment_status"
+        )
+        .eq("payment_request_id", payment.id)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+    if (lookupError) {
+      console.error("Existing order lookup error:", lookupError);
+      return NextResponse.json(
+        { error: "Unable to check existing payment orders." },
+        { status: 500 }
+      );
+    }
+
+    if (existingTransaction) {
+      if (
+        Number(existingTransaction.amount) !== Number(payment.amount_due) ||
+        existingTransaction.currency !== payment.currency
+      ) {
+        return NextResponse.json(
+          { error: "Existing payment order amount does not match." },
+          { status: 409 }
+        );
+      }
+
+      if (
+        ["captured", "partially_refunded", "refunded"].includes(
+          existingTransaction.payment_status
+        )
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "A payment has already been recorded for this request. Please contact support if you need assistance.",
+          },
+          { status: 409 }
+        );
+      }
+
+      if (
+        !["created", "authorized", "failed"].includes(
+          existingTransaction.payment_status
+        )
+      ) {
+        return NextResponse.json(
+          { error: "Existing payment order cannot be reused." },
+          { status: 409 }
+        );
+      }
+
+      // Reuse the existing order instead of creating another one.
+      return NextResponse.json({
+        success: true,
+        order: {
+          id: existingTransaction.razorpay_order_id,
+          amount: amountInPaise,
+          currency: payment.currency,
+        },
+        keyId: razorpayKeyId,
+        bookingReference: payment.booking_reference,
+      });
+    }
+
+    // No existing transaction: create the first Razorpay order.
     const order = await razorpay.orders.create({
       amount: amountInPaise,
-      currency: "INR",
+      currency: payment.currency,
       receipt: `KCT-${payment.id.replace(/-/g, "").slice(0, 24)}`,
       notes: {
         payment_request_id: payment.id,
@@ -128,23 +183,18 @@ export async function POST(
       },
     });
 
-    // Record the Razorpay order in our transaction table.
     const { error: transactionError } = await supabaseAdmin
       .from("booking_payment_transactions")
       .insert({
         payment_request_id: payment.id,
         razorpay_order_id: order.id,
         amount: payment.amount_due,
-        currency: "INR",
+        currency: payment.currency,
         payment_status: "created",
       });
 
     if (transactionError) {
-      console.error(
-        "Payment transaction insert error:",
-        transactionError
-      );
-
+      console.error("Payment transaction insert error:", transactionError);
       return NextResponse.json(
         {
           error:
@@ -153,13 +203,6 @@ export async function POST(
         { status: 500 }
       );
     }
-
-    await supabaseAdmin
-      .from("booking_payment_requests")
-      .update({
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", payment.id);
 
     return NextResponse.json({
       success: true,
@@ -173,7 +216,6 @@ export async function POST(
     });
   } catch (error) {
     console.error("Razorpay order creation error:", error);
-
     return NextResponse.json(
       { error: "Unable to start the payment. Please try again later." },
       { status: 500 }
