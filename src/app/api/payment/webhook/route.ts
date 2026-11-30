@@ -79,13 +79,21 @@ export async function POST(request: NextRequest) {
       }
     );
 
-    // Handle refund events separately.
+    // --------------------------------------------------
+    // REFUND PROCESSED
+    // --------------------------------------------------
+
     if (event === "refund.processed") {
       const refund = payload.payload?.refund?.entity;
 
-      if (!refund?.id || !refund?.payment_id || !refund?.amount) {
+      if (
+        !refund?.id ||
+        !refund?.payment_id ||
+        !Number.isSafeInteger(Number(refund.amount)) ||
+        Number(refund.amount) <= 0
+      ) {
         return NextResponse.json(
-          { error: "Refund details are incomplete." },
+          { error: "Refund details are incomplete or invalid." },
           { status: 400 }
         );
       }
@@ -93,7 +101,7 @@ export async function POST(request: NextRequest) {
       const { data: transaction, error: transactionError } =
         await supabaseAdmin
           .from("booking_payment_transactions")
-          .select("id, payment_request_id, amount, currency")
+          .select("id, amount, currency, payment_status")
           .eq("razorpay_payment_id", refund.payment_id)
           .maybeSingle();
 
@@ -114,71 +122,128 @@ export async function POST(request: NextRequest) {
         });
       }
 
-      const refundAmount = Number(refund.amount) / 100;
-
-      // Insert refund record. Duplicate webhook deliveries are safe.
-      const { error: refundInsertError } = await supabaseAdmin
-        .from("booking_payment_refunds")
-        .upsert(
-          {
-            transaction_id: transaction.id,
-            razorpay_refund_id: refund.id,
-            razorpay_payment_id: refund.payment_id,
-            amount: refundAmount,
-            currency: transaction.currency,
-            refund_status: "processed",
-            updated_at: new Date().toISOString(),
-          },
-          {
-            onConflict: "razorpay_refund_id",
-            ignoreDuplicates: true,
-          }
+      if (refund.currency && refund.currency !== transaction.currency) {
+        return NextResponse.json(
+          { error: "Refund currency does not match payment currency." },
+          { status: 400 }
         );
+      }
 
-      if (refundInsertError) {
-        console.error("Refund record insert error:", refundInsertError);
+      const refundAmount = Number(refund.amount) / 100;
+      const originalAmount = Number(transaction.amount);
+
+      if (
+        !Number.isFinite(refundAmount) ||
+        refundAmount <= 0 ||
+        refundAmount > originalAmount
+      ) {
+        return NextResponse.json(
+          { error: "Invalid refund amount." },
+          { status: 400 }
+        );
+      }
+
+      // Check whether this refund was already recorded.
+      const { data: existingRefund, error: existingRefundError } =
+        await supabaseAdmin
+          .from("booking_payment_refunds")
+          .select("id")
+          .eq("razorpay_refund_id", refund.id)
+          .maybeSingle();
+
+      if (existingRefundError) {
+        console.error("Refund duplicate check error:", existingRefundError);
 
         return NextResponse.json(
-          { error: "Unable to record refund." },
+          { error: "Unable to check existing refund." },
           { status: 500 }
         );
       }
 
-      // Calculate total processed refunds for this payment.
-      const { data: refunds, error: refundsError } =
+      if (!existingRefund) {
+        // Calculate existing refunds before inserting.
+        const { data: existingRefunds, error: refundsError } =
+          await supabaseAdmin
+            .from("booking_payment_refunds")
+            .select("amount")
+            .eq("transaction_id", transaction.id)
+            .eq("refund_status", "processed");
+
+        if (refundsError) {
+          console.error("Refund total lookup error:", refundsError);
+
+          return NextResponse.json(
+            { error: "Unable to calculate existing refunds." },
+            { status: 500 }
+          );
+        }
+
+        const existingTotal = (existingRefunds ?? []).reduce(
+          (total, item) => total + Number(item.amount),
+          0
+        );
+
+        if (existingTotal + refundAmount > originalAmount + 0.001) {
+          return NextResponse.json(
+            { error: "Total refunds would exceed the original payment." },
+            { status: 400 }
+          );
+        }
+
+        // Only insert columns that exist in the actual table.
+        const { error: refundInsertError } = await supabaseAdmin
+          .from("booking_payment_refunds")
+          .insert({
+            transaction_id: transaction.id,
+            razorpay_refund_id: refund.id,
+            amount: refundAmount,
+            refund_status: "processed",
+          });
+
+        if (refundInsertError) {
+          // Handle a duplicate webhook delivery safely.
+          if (refundInsertError.code !== "23505") {
+            console.error("Refund record insert error:", refundInsertError);
+
+            return NextResponse.json(
+              { error: "Unable to record refund." },
+              { status: 500 }
+            );
+          }
+        }
+      }
+
+      // Recalculate total refunds after insertion or duplicate delivery.
+      const { data: allRefunds, error: allRefundsError } =
         await supabaseAdmin
           .from("booking_payment_refunds")
           .select("amount")
           .eq("transaction_id", transaction.id)
           .eq("refund_status", "processed");
 
-      if (refundsError) {
-        console.error("Refund total lookup error:", refundsError);
+      if (allRefundsError) {
+        console.error("Refund total calculation error:", allRefundsError);
 
         return NextResponse.json(
-          { error: "Unable to calculate refund total." },
+          { error: "Unable to calculate total refunds." },
           { status: 500 }
         );
       }
 
-      const totalRefunded = (refunds ?? []).reduce(
+      const totalRefunded = (allRefunds ?? []).reduce(
         (total, item) => total + Number(item.amount),
         0
       );
 
-      const originalAmount = Number(transaction.amount);
-
-      if (totalRefunded > originalAmount) {
-        console.error("Refund total exceeds original payment amount.");
-
+      if (totalRefunded > originalAmount + 0.001) {
         return NextResponse.json(
-          { error: "Refund total exceeds payment amount." },
+          { error: "Refund total exceeds original payment." },
           { status: 400 }
         );
       }
 
       const paymentStatus =
-        totalRefunded >= originalAmount
+        totalRefunded >= originalAmount - 0.001
           ? "refunded"
           : "partially_refunded";
 
@@ -207,7 +272,10 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Handle normal payment events.
+    // --------------------------------------------------
+    // NORMAL PAYMENT EVENTS
+    // --------------------------------------------------
+
     const payment = payload.payload?.payment?.entity;
 
     if (!payment?.order_id || !payment.id) {
@@ -287,6 +355,32 @@ export async function POST(request: NextRequest) {
         });
     }
 
+    // Never allow an old payment event to overwrite refund status.
+    if (
+      transaction.payment_status === "partially_refunded" ||
+      transaction.payment_status === "refunded"
+    ) {
+      return NextResponse.json({
+        success: true,
+        ignored: true,
+        reason: "Payment already has a refund status.",
+        event,
+      });
+    }
+
+    // A captured payment must not be downgraded by an older event.
+    if (
+      transaction.payment_status === "captured" &&
+      (paymentStatus === "authorized" || paymentStatus === "failed")
+    ) {
+      return NextResponse.json({
+        success: true,
+        ignored: true,
+        reason: "Payment is already captured.",
+        event,
+      });
+    }
+
     const { error: updateTransactionError } =
       await supabaseAdmin
         .from("booking_payment_transactions")
@@ -311,14 +405,24 @@ export async function POST(request: NextRequest) {
     }
 
     if (paymentStatus === "captured") {
-      const { data: paymentRequest } = await supabaseAdmin
-        .from("booking_payment_requests")
-        .select("id, booking_id, status")
-        .eq("id", transaction.payment_request_id)
-        .maybeSingle();
+      const { data: paymentRequest, error: paymentRequestError } =
+        await supabaseAdmin
+          .from("booking_payment_requests")
+          .select("id, booking_id, status")
+          .eq("id", transaction.payment_request_id)
+          .maybeSingle();
+
+      if (paymentRequestError) {
+        console.error("Payment request lookup error:", paymentRequestError);
+
+        return NextResponse.json(
+          { error: "Unable to find payment request." },
+          { status: 500 }
+        );
+      }
 
       if (paymentRequest && paymentRequest.status === "pending") {
-        await supabaseAdmin
+        const { error: requestUpdateError } = await supabaseAdmin
           .from("booking_payment_requests")
           .update({
             status: "paid",
@@ -326,13 +430,31 @@ export async function POST(request: NextRequest) {
           })
           .eq("id", paymentRequest.id);
 
-        await supabaseAdmin
+        if (requestUpdateError) {
+          console.error("Payment request update error:", requestUpdateError);
+
+          return NextResponse.json(
+            { error: "Unable to update payment request." },
+            { status: 500 }
+          );
+        }
+
+        const { error: bookingUpdateError } = await supabaseAdmin
           .from("booking_enquiries")
           .update({
             status: "Paid",
             updated_at: new Date().toISOString(),
           })
           .eq("id", paymentRequest.booking_id);
+
+        if (bookingUpdateError) {
+          console.error("Booking status update error:", bookingUpdateError);
+
+          return NextResponse.json(
+            { error: "Unable to update booking status." },
+            { status: 500 }
+          );
+        }
       }
     }
 
