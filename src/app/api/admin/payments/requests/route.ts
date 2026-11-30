@@ -197,11 +197,11 @@ export async function POST(request: NextRequest) {
       }
     );
 
-    // Find the booking.
+    // Find the booking and its current status.
     const { data: booking, error: bookingError } =
       await supabaseAdmin
         .from("booking_enquiries")
-        .select("id, booking_reference")
+        .select("id, booking_reference, status")
         .eq("id", bookingId)
         .single();
 
@@ -209,6 +209,53 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         { error: "Booking not found." },
         { status: 404 }
+      );
+    }
+
+    // Prevent payment requests for paid, cancelled or completed bookings.
+    if (
+      booking.status === "Paid" ||
+      booking.status === "Cancelled" ||
+      booking.status === "Trip Completed"
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "A payment request cannot be created for this booking status.",
+        },
+        { status: 409 }
+      );
+    }
+
+    // Prevent another active payment request for the same booking.
+    const { data: existingRequest, error: existingRequestError } =
+      await supabaseAdmin
+        .from("booking_payment_requests")
+        .select("id")
+        .eq("booking_id", booking.id)
+        .eq("status", "pending")
+        .limit(1)
+        .maybeSingle();
+
+    if (existingRequestError) {
+      console.error(
+        "Existing payment request lookup error:",
+        existingRequestError
+      );
+
+      return NextResponse.json(
+        { error: "Unable to check existing payment requests." },
+        { status: 500 }
+      );
+    }
+
+    if (existingRequest) {
+      return NextResponse.json(
+        {
+          error:
+            "An active payment request already exists for this booking.",
+        },
+        { status: 409 }
       );
     }
 
