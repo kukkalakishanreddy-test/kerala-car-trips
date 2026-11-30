@@ -274,25 +274,19 @@ export default function BookingForm() {
         body: JSON.stringify({
           phone: number,
           name: values.name.trim(),
+
+          // Match the trip types expected by the WhatsApp API.
+          tripType: values.tripType === "Kochi local trip"
+            ? "Kochi local sightseeing"
+            : "Kerala grand scenic circuit",
+
+          whatsappConsent: whatsappConsent,
           pickup: BUSINESS_PICKUP,
           destination: displayedDestination,
           travelDate: `${formatDate(values.fromDate)} to ${formatDate(
             values.toDate
           )}`,
-          itinerary: [
-            `From Date: ${formatDate(values.fromDate)}`,
-            `To Date: ${formatDate(values.toDate)}`,
-            `Duration: ${estimate.days} day(s)`,
-            `Travellers: ${values.travellers}`,
-            `Trip type: ${values.tripType}`,
-            `Route: ${BUSINESS_PICKUP} to ${displayedDestination}`,
-            luggageSummary,
-            `${estimate.includedKmPerDay} km/day FREE`,
-            `Additional distance charge: ₹${EXTRA_KM_RATE}/km beyond allowance`,
-            `Daily rate: ₹${estimate.ratePerDay.toLocaleString("en-IN")}`,
-            `Base fare: ₹${estimate.base.toLocaleString("en-IN")}`,
-            `Additional requests: ${values.notes.trim() || "None"}`,
-          ].join("\n"),
+          itinerary: quotationText(),
           total: `₹${estimate.total.toLocaleString("en-IN")}`,
         }),
       });
@@ -456,15 +450,15 @@ export default function BookingForm() {
   // VEHICLE IMAGE STYLE
   // ---------------------------------------------------------
 
- const vehicleImageStyle = {
-  display: "block",
-  width: "100%",
-  height: "220px",
-  objectFit: "contain" as const,
-  objectPosition: "center",
-  borderRadius: "12px",
-  background: "transparent",
-};
+  const vehicleImageStyle = {
+    display: "block",
+    width: "100%",
+    height: "220px",
+    objectFit: "contain" as const,
+    objectPosition: "center",
+    borderRadius: "12px",
+    background: "transparent",
+  };
 
   // ---------------------------------------------------------
   // VEHICLE IMAGE ELEMENT
