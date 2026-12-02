@@ -1,7 +1,15 @@
 
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useState } from "react";
+import {
+  RefreshCw,
+  CreditCard,
+  Copy,
+  CheckCircle,
+  AlertCircle,
+  Loader2,
+} from "lucide-react";
 import { supabase } from "@/lib/supabase";
 
 type Booking = {
@@ -17,63 +25,62 @@ type Booking = {
   confirmed_fare: number | null;
   status: string | null;
   created_at: string;
+  totalQuotation: number;
+  amountPaid: number;
+  balanceAmount: number;
+  totalRefunded: number;
+  paymentStatus: "Unpaid" | "Partially Paid" | "Paid" | "Refunded";
 };
 
-type PaymentRequest = {
-  id: string;
-  bookingReference: string;
-  paymentToken: string;
-  amountDue: number;
-};
+const formatRupees = (amount: number) =>
+  `₹${Number(amount || 0).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 
 export default function AdminPaymentsPage() {
   const [bookings, setBookings] = useState<Booking[]>([]);
-  const [selectedBooking, setSelectedBooking] = useState<Booking | null>(null);
-  const [quotation, setQuotation] = useState("");
-  const [advance, setAdvance] = useState("");
+  const [selectedBooking, setSelectedBooking] = useState("");
+  const [quotationAmount, setQuotationAmount] = useState("");
+  const [advanceAmount, setAdvanceAmount] = useState("");
   const [processingFee, setProcessingFee] = useState("0");
-  const [paymentRequest, setPaymentRequest] =
-    useState<PaymentRequest | null>(null);
-  const [search, setSearch] = useState("");
+  const [paymentLink, setPaymentLink] = useState("");
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
-  const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  const getAccessToken = async () => {
+    if (!supabase) {
+      throw new Error("Supabase is not configured.");
+    }
+
+    const { data, error } = await supabase.auth.getSession();
+
+    if (error || !data.session?.access_token) {
+      throw new Error("Your admin session has expired. Please log in again.");
+    }
+
+    return data.session.access_token;
+  };
 
   const loadBookings = useCallback(async () => {
     setLoading(true);
     setError("");
 
     try {
-      if (!supabase) {
-        throw new Error("Supabase configuration is missing.");
-      }
-
-      const { data: sessionData, error: sessionError } =
-        await supabase.auth.getSession();
-
-      if (sessionError || !sessionData.session) {
-        throw new Error("Please log in to your admin account first.");
-      }
+      const token = await getAccessToken();
 
       const response = await fetch("/api/admin/payments/requests", {
         method: "GET",
         headers: {
-          Authorization: `Bearer ${sessionData.session.access_token}`,
+          Authorization: `Bearer ${token}`,
         },
         cache: "no-store",
       });
 
-      const responseText = await response.text();
-      let result: { bookings?: Booking[]; error?: string };
-
-      try {
-        result = JSON.parse(responseText);
-      } catch {
-        throw new Error(
-          `Server returned an unexpected response (HTTP ${response.status}).`
-        );
-      }
+      const result = await response.json();
 
       if (!response.ok) {
         throw new Error(result.error || "Unable to load bookings.");
@@ -93,371 +100,671 @@ export default function AdminPaymentsPage() {
     loadBookings();
   }, [loadBookings]);
 
-  const createPaymentRequest = async (event: React.FormEvent) => {
+  const selectedBookingDetails = bookings.find(
+    (booking) => String(booking.id) === selectedBooking
+  );
+
+
+const isFullyPaid =
+  (selectedBookingDetails?.totalQuotation ?? 0) > 0 &&
+  (
+    selectedBookingDetails?.paymentStatus === "Paid" ||
+    (selectedBookingDetails?.balanceAmount ?? 0) <= 0.01
+  );
+
+
+  const isBookingClosed = [
+    "cancelled",
+    "trip completed",
+  ].includes(
+    String(selectedBookingDetails?.status || "").toLowerCase()
+  );
+
+  const handleBookingChange = (id: string) => {
+    setSelectedBooking(id);
+    setPaymentLink("");
+    setMessage("");
+    setError("");
+    setAdvanceAmount("");
+    setProcessingFee("0");
+
+    const booking = bookings.find((item) => String(item.id) === id);
+
+    setQuotationAmount(
+      booking
+        ? String(booking.totalQuotation || booking.confirmed_fare || "")
+        : ""
+    );
+  };
+
+  const createPaymentRequest = async (
+    event: FormEvent<HTMLFormElement>
+  ) => {
     event.preventDefault();
+
     setError("");
     setMessage("");
-    setPaymentRequest(null);
+    setPaymentLink("");
 
-    if (!selectedBooking) {
-      setError("Please select a booking.");
+    if (!selectedBooking || !selectedBookingDetails) {
+      setError("Please select a valid booking.");
       return;
     }
 
-    const quotationAmount = Number(quotation);
-    const advanceAmount = Number(advance);
-    const feeAmount = Number(processingFee);
+    if (isFullyPaid) {
+      setError(
+        "This booking is fully paid. No further payment request can be created."
+      );
+      return;
+    }
+
+    if (isBookingClosed) {
+      setError(
+        "Payment requests cannot be created for cancelled or completed bookings."
+      );
+      return;
+    }
+
+    const quotation = Number(quotationAmount);
+    const advance = Number(advanceAmount);
+    const fee = Number(processingFee || 0);
+    const balance = selectedBookingDetails.balanceAmount;
 
     if (
-      !Number.isFinite(quotationAmount) ||
-      !Number.isFinite(advanceAmount) ||
-      !Number.isFinite(feeAmount) ||
-      quotationAmount <= 0 ||
-      advanceAmount <= 0 ||
-      advanceAmount > quotationAmount ||
-      feeAmount < 0
+      !Number.isFinite(quotation) ||
+      !Number.isFinite(advance) ||
+      !Number.isFinite(fee) ||
+      quotation <= 0 ||
+      advance <= 0 ||
+      advance > balance + 0.001 ||
+      fee < 0
     ) {
-      setError("Please enter valid quotation, advance and fee amounts.");
+      setError(
+        `Enter valid amounts. The maximum permitted advance is ${formatRupees(balance)}.`
+      );
       return;
     }
 
     setCreating(true);
 
     try {
-      if (!supabase) {
-        throw new Error("Supabase configuration is missing.");
-      }
-
-      const { data: sessionData, error: sessionError } =
-        await supabase.auth.getSession();
-
-      if (sessionError || !sessionData.session) {
-        throw new Error("Your admin session has expired. Please log in again.");
-      }
+      const token = await getAccessToken();
 
       const response = await fetch("/api/admin/payments/requests", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${sessionData.session.access_token}`,
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          bookingId: selectedBooking.id,
-          quotationAmount,
-          advanceAmount,
-          processingFee: feeAmount,
+          bookingId: Number(selectedBooking),
+          quotationAmount: quotation,
+          advanceAmount: advance,
+          processingFee: fee,
         }),
       });
 
-      const responseText = await response.text();
-      let result: {
-        error?: string;
-        paymentRequest?: PaymentRequest;
-      };
+      const result = await response.json();
 
-      try {
-        result = JSON.parse(responseText);
-      } catch {
+      if (!response.ok || !result.paymentRequest) {
         throw new Error(
-          `Server returned an unexpected response (HTTP ${response.status}).`
+          result.error || "Unable to create payment request."
         );
       }
 
-      if (!response.ok || !result.paymentRequest) {
-        throw new Error(result.error || "Unable to create payment request.");
-      }
+      const link = `${window.location.origin}/payment/${result.paymentRequest.paymentToken}`;
 
-      setPaymentRequest(result.paymentRequest);
-      setMessage("Payment request created successfully.");
+      setPaymentLink(link);
+      setMessage(
+        `Payment request created for ${result.paymentRequest.bookingReference}.`
+      );
+
       await loadBookings();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Unable to create payment request."
+        err instanceof Error ? err.message : "Something went wrong."
       );
     } finally {
       setCreating(false);
     }
   };
 
-  const paymentLink = paymentRequest
-    ? `${typeof window !== "undefined" ? window.location.origin : ""}/payment/${paymentRequest.paymentToken}`
-    : "";
-
   const copyPaymentLink = async () => {
+    if (!paymentLink) return;
+
     try {
       await navigator.clipboard.writeText(paymentLink);
-      setMessage("Payment link copied. You can now send it to the customer.");
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
     } catch {
       setError("Unable to copy the link. Please copy it manually.");
     }
   };
 
-  const filteredBookings = bookings.filter((booking) => {
-    const term = search.toLowerCase();
-
-    return (
-      (booking.name || "").toLowerCase().includes(term) ||
-      (booking.phone || "").toLowerCase().includes(term) ||
-      (booking.booking_reference || "").toLowerCase().includes(term)
-    );
-  });
+  const styles: Record<string, React.CSSProperties> = {
+    page: {
+      minHeight: "100vh",
+      background: "#f5f7f5",
+      padding: "32px 18px",
+      color: "#18352b",
+    },
+    container: {
+      maxWidth: "1100px",
+      margin: "0 auto",
+    },
+    header: {
+      display: "flex",
+      justifyContent: "space-between",
+      alignItems: "center",
+      flexWrap: "wrap",
+      gap: "15px",
+      marginBottom: "28px",
+    },
+    title: {
+      fontSize: "28px",
+      fontWeight: 750,
+      margin: "0 0 6px",
+    },
+    subtitle: {
+      color: "#68776f",
+      margin: 0,
+    },
+    button: {
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: "8px",
+      padding: "11px 17px",
+      border: "none",
+      borderRadius: "9px",
+      background: "#176b4d",
+      color: "#fff",
+      fontWeight: 650,
+      cursor: "pointer",
+    },
+    card: {
+      background: "#fff",
+      padding: "26px",
+      borderRadius: "15px",
+      border: "1px solid #e3eae4",
+      marginBottom: "22px",
+      boxShadow: "0 4px 18px rgba(20,50,35,0.04)",
+    },
+    sectionTitle: {
+      fontSize: "19px",
+      fontWeight: 700,
+      margin: "0 0 20px",
+    },
+    label: {
+      display: "block",
+      fontSize: "14px",
+      fontWeight: 650,
+      marginBottom: "8px",
+    },
+    input: {
+      width: "100%",
+      padding: "12px 13px",
+      border: "1px solid #d7e0d9",
+      borderRadius: "8px",
+      background: "#fff",
+      color: "#18352b",
+      fontSize: "15px",
+      marginBottom: "18px",
+      boxSizing: "border-box",
+    },
+    grid: {
+      display: "grid",
+      gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
+      gap: "12px",
+    },
+    notice: {
+      padding: "13px 15px",
+      borderRadius: "9px",
+      marginBottom: "18px",
+      fontSize: "14px",
+    },
+    paymentLink: {
+      overflowWrap: "anywhere",
+      padding: "12px",
+      borderRadius: "8px",
+      background: "#f2f6f2",
+      border: "1px solid #dce8dd",
+      marginBottom: "14px",
+      fontSize: "14px",
+    },
+    muted: {
+      color: "#738078",
+      fontSize: "14px",
+    },
+    summaryItem: {
+      background: "#f5f7f5",
+      borderRadius: "9px",
+      padding: "13px",
+      minWidth: 0,
+    },
+  };
 
   return (
-    <main className="min-h-screen bg-gray-50 px-4 py-8 text-gray-900 sm:px-8">
-      <div className="mx-auto max-w-6xl">
-        <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
+    <main style={styles.page}>
+      <div style={styles.container}>
+        <div style={styles.header}>
           <div>
-            <h1 className="text-2xl font-bold">Payment Management</h1>
-            <p className="mt-1 text-sm text-gray-500">
-              Create advance payment requests for customer bookings.
+            <h1 style={styles.title}>Payment Management</h1>
+            <p style={styles.subtitle}>
+              Manage booking quotations and customer payment requests.
             </p>
           </div>
 
           <button
+            type="button"
+            style={{
+              ...styles.button,
+              opacity: loading ? 0.6 : 1,
+            }}
             onClick={loadBookings}
             disabled={loading}
-            className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium hover:bg-gray-100 disabled:opacity-50"
           >
+            <RefreshCw size={17} />
             {loading ? "Loading..." : "Refresh bookings"}
           </button>
         </div>
 
         {error && (
-          <div className="mb-5 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+          <div
+            style={{
+              ...styles.notice,
+              background: "#fff0ef",
+              color: "#a52c26",
+            }}
+          >
+            <AlertCircle
+              size={17}
+              style={{ verticalAlign: "middle" }}
+            />{" "}
             {error}
           </div>
         )}
 
         {message && (
-          <div className="mb-5 rounded-lg border border-green-200 bg-green-50 p-4 text-sm text-green-700">
+          <div
+            style={{
+              ...styles.notice,
+              background: "#eaf7ed",
+              color: "#176b4d",
+            }}
+          >
+            <CheckCircle
+              size={17}
+              style={{ verticalAlign: "middle" }}
+            />{" "}
             {message}
           </div>
         )}
 
-        <div className="grid gap-6 lg:grid-cols-2">
-          <section className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
-            <h2 className="mb-4 text-lg font-semibold">
-              Booking enquiries
-            </h2>
+        <section style={styles.card}>
+          <h2 style={styles.sectionTitle}>Create a payment request</h2>
 
-            <input
-              type="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search customer, phone or booking reference"
-              className="mb-4 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-green-600"
-            />
+          <form onSubmit={createPaymentRequest}>
+            <label style={styles.label}>Select customer booking</label>
 
             {loading ? (
-              <p className="py-8 text-center text-sm text-gray-500">
-                Loading bookings...
-              </p>
-            ) : filteredBookings.length === 0 ? (
-              <p className="py-8 text-center text-sm text-gray-500">
-                No booking enquiries found.
-              </p>
+              <p style={styles.muted}>Loading bookings...</p>
             ) : (
-              <div className="max-h-[600px] space-y-3 overflow-y-auto">
-                {filteredBookings.map((booking) => (
-                  <button
-                    key={booking.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedBooking(booking);
-                      setQuotation(
-                        booking.confirmed_fare
-                          ? String(booking.confirmed_fare)
-                          : ""
-                      );
-                      setAdvance("");
-                      setProcessingFee("0");
-                      setPaymentRequest(null);
-                      setError("");
-                      setMessage("");
-                    }}
-                    className={`w-full rounded-lg border p-4 text-left transition ${
-                      selectedBooking?.id === booking.id
-                        ? "border-green-600 bg-green-50"
-                        : "border-gray-200 hover:border-gray-400"
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold">
-                        {booking.name || "Customer"}
-                      </span>
-                      <span className="rounded-full bg-gray-100 px-2 py-1 text-xs text-gray-600">
-                        {booking.status || "New Enquiry"}
-                      </span>
-                    </div>
-
-                    <p className="mt-1 text-xs text-gray-500">
-                      {booking.booking_reference}
-                    </p>
-                    <p className="mt-2 text-sm">
-                      {booking.phone || "No phone number"}
-                    </p>
-                    <p className="mt-1 text-sm text-gray-600">
-                      {booking.pickup || "Pickup not specified"} →{" "}
-                      {booking.destination || "Destination not specified"}
-                    </p>
-                  </button>
+              <select
+                value={selectedBooking}
+                onChange={(event) =>
+                  handleBookingChange(event.target.value)
+                }
+                required
+                style={styles.input}
+              >
+                <option value="">Choose a booking</option>
+                {bookings.map((booking) => (
+                  <option key={booking.id} value={booking.id}>
+                    {booking.booking_reference} —{" "}
+                    {booking.name || "Customer"} —{" "}
+                    {booking.phone || "No phone"} —{" "}
+                    {booking.paymentStatus}
+                  </option>
                 ))}
-              </div>
+              </select>
             )}
-          </section>
 
-          <section className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
-            <h2 className="mb-4 text-lg font-semibold">
-              Create payment request
-            </h2>
-
-            {!selectedBooking ? (
-              <p className="rounded-lg bg-gray-50 p-6 text-center text-sm text-gray-500">
-                Select a booking from the list to prepare its payment request.
-              </p>
-            ) : (
+            {selectedBookingDetails && (
               <>
-                <div className="mb-5 rounded-lg bg-gray-50 p-4">
-                  <p className="font-semibold">
-                    {selectedBooking.name || "Customer"}
-                  </p>
-                  <p className="mt-1 text-xs text-gray-500">
-                    {selectedBooking.booking_reference}
-                  </p>
-                  <p className="mt-2 text-sm">
-                    {selectedBooking.phone || "No phone number"}
-                  </p>
-                  <p className="mt-1 text-sm text-gray-600">
-                    {selectedBooking.destination}
-                  </p>
+                <div style={styles.notice}>
+                  <strong>
+                    {selectedBookingDetails.name || "Customer"}
+                  </strong>
+                  <br />
+                  {selectedBookingDetails.pickup ||
+                    "Pickup not specified"}{" "}
+                  →{" "}
+                  {selectedBookingDetails.destination ||
+                    "Destination not specified"}
+                  <br />
+                  Phone: {selectedBookingDetails.phone || "Not provided"}
+                  <br />
+                  Booking status:{" "}
+{[
+  "Paid",
+  "Partially Paid",
+  "Unpaid",
+  "Refunded",
+  "Payment Requested",
+].includes(selectedBookingDetails.status || "")
+  ? selectedBookingDetails.paymentStatus
+  : selectedBookingDetails.status || "New Enquiry"}
+                  <br />
+                  Payment status:{" "}
+                  <strong>
+                    {selectedBookingDetails.paymentStatus}
+                  </strong>
                 </div>
 
-                <form onSubmit={createPaymentRequest} className="space-y-4">
-                  <div>
-                    <label className="mb-1 block text-sm font-medium">
-                      Total quotation amount (₹)
-                    </label>
-                    <input
-                      type="number"
-                      min="0.01"
-                      step="0.01"
-                      required
-                      value={quotation}
-                      onChange={(event) => setQuotation(event.target.value)}
-                      className="w-full rounded-lg border border-gray-300 px-3 py-2 outline-none focus:border-green-600"
-                      placeholder="Example: 15000"
-                    />
+                <div style={styles.grid}>
+                  {[
+                    {
+                      label: "Total quotation",
+                      value: selectedBookingDetails.totalQuotation,
+                    },
+                    {
+                      label: "Amount paid",
+                      value: selectedBookingDetails.amountPaid,
+                    },
+                    {
+                      label: "Outstanding balance",
+                      value: selectedBookingDetails.balanceAmount,
+                    },
+                    {
+                      label: "Total refunded",
+                      value: selectedBookingDetails.totalRefunded,
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      style={styles.summaryItem}
+                    >
+                      <p style={styles.muted}>{item.label}</p>
+                      <strong>{formatRupees(item.value)}</strong>
+                    </div>
+                  ))}
+                </div>
+
+                {isFullyPaid && (
+                  <div
+                    style={{
+                      ...styles.notice,
+                      background: "#eaf7ed",
+                      color: "#176b4d",
+                      marginTop: "18px",
+                      marginBottom: "0",
+                    }}
+                  >
+                    This booking is fully paid. No further payment request
+                    can be created.
+                  </div>
+                )}
+
+                {isBookingClosed && !isFullyPaid && (
+                  <div
+                    style={{
+                      ...styles.notice,
+                      background: "#fff5e8",
+                      color: "#92520b",
+                      marginTop: "18px",
+                      marginBottom: "0",
+                    }}
+                  >
+                    This booking is cancelled or completed. New payment
+                    requests are not permitted.
+                  </div>
+                )}
+              </>
+            )}
+
+            {selectedBookingDetails &&
+              !isFullyPaid &&
+              !isBookingClosed && (
+                <>
+                  <div style={{ ...styles.grid, marginTop: "22px" }}>
+                    <div>
+                      <label style={styles.label}>
+                        Total quotation (₹)
+                      </label>
+
+<input
+  type="number"
+  min="0.01"
+  step="0.01"
+  required
+  value={quotationAmount}
+  onChange={(event) =>
+    setQuotationAmount(event.target.value)
+  }
+  disabled={selectedBookingDetails.amountPaid > 0}
+  style={{
+    ...styles.input,
+    background:
+      selectedBookingDetails.amountPaid > 0
+        ? "#f0f2f0"
+        : "#fff",
+  }}
+  placeholder="Example: 18000"
+/>
+
+                      {selectedBookingDetails.amountPaid > 0 && (
+                        <p style={styles.muted}>
+                          Quotation is locked because a payment has
+                          already been received.
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label style={styles.label}>
+                        Advance payment (₹)
+                      </label>
+
+<input
+  type="number"
+  min="0.01"
+  max={selectedBookingDetails.balanceAmount}
+  step="0.01"
+  required
+  value={advanceAmount}
+  onChange={(event) => {
+    const value = event.target.value;
+    const maximum = selectedBookingDetails.balanceAmount;
+
+    if (value === "") {
+      setAdvanceAmount("");
+    } else {
+      setAdvanceAmount(
+        String(Math.min(Number(value), maximum))
+      );
+    }
+  }}
+  style={styles.input}
+  placeholder="Example: 5000"
+/>
+
+                      <p style={styles.muted}>
+                        Maximum advance:{" "}
+                        {formatRupees(
+                          selectedBookingDetails.balanceAmount
+                        )}
+                      </p>
+                    </div>
+
+                    <div>
+                      <label style={styles.label}>
+                        Processing fee (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        required
+                        value={processingFee}
+                        onChange={(event) =>
+                          setProcessingFee(event.target.value)
+                        }
+                        style={styles.input}
+                        placeholder="0"
+                      />
+                    </div>
                   </div>
 
-                  <div>
-                    <label className="mb-1 block text-sm font-medium">
-                      Advance payment amount (₹)
-                    </label>
-                    <input
-                      type="number"
-                      min="0.01"
-                      step="0.01"
-                      required
-                      value={advance}
-                      onChange={(event) => setAdvance(event.target.value)}
-                      className="w-full rounded-lg border border-gray-300 px-3 py-2 outline-none focus:border-green-600"
-                      placeholder="Example: 5000"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-sm font-medium">
-                      Payment processing fee (₹)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      required
-                      value={processingFee}
-                      onChange={(event) =>
-                        setProcessingFee(event.target.value)
-                      }
-                      className="w-full rounded-lg border border-gray-300 px-3 py-2 outline-none focus:border-green-600"
-                    />
-                    <p className="mt-1 text-xs text-gray-500">
-                      Enter the applicable fee after checking your payment
-                      provider's charges and applicable rules.
+                  <div style={styles.notice}>
+                    <strong>
+                      Amount customer will be asked to pay:
+                    </strong>{" "}
+                    {formatRupees(
+                      (Number(advanceAmount) || 0) +
+                        (Number(processingFee) || 0)
+                    )}
+                    <p style={styles.muted}>
+                      The advance is applied towards the outstanding
+                      booking balance. The processing fee is shown
+                      separately.
                     </p>
-                  </div>
-
-                  <div className="rounded-lg bg-gray-50 p-4 text-sm">
-                    <div className="flex justify-between py-1">
-                      <span>Advance</span>
-                      <span>₹{Number(advance || 0).toFixed(2)}</span>
-                    </div>
-                    <div className="flex justify-between py-1">
-                      <span>Processing fee</span>
-                      <span>₹{Number(processingFee || 0).toFixed(2)}</span>
-                    </div>
-                    <div className="mt-2 flex justify-between border-t border-gray-200 pt-3 font-bold">
-                      <span>Customer pays</span>
-                      <span>
-                        ₹
-                        {(
-                          Number(advance || 0) +
-                          Number(processingFee || 0)
-                        ).toFixed(2)}
-                      </span>
-                    </div>
                   </div>
 
                   <button
                     type="submit"
-                    disabled={creating}
-                    className="w-full rounded-lg bg-green-700 px-4 py-3 font-semibold text-white hover:bg-green-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    style={{
+                      ...styles.button,
+                      opacity: creating ? 0.6 : 1,
+                    }}
+                    disabled={creating || loading}
                   >
-                    {creating ? "Creating request..." : "Create payment request"}
+                    {creating ? (
+                      <Loader2 size={18} />
+                    ) : (
+                      <CreditCard size={18} />
+                    )}
+                    {creating
+                      ? "Creating..."
+                      : "Create payment request"}
                   </button>
-                </form>
-              </>
-            )}
-          </section>
-        </div>
+                </>
+              )}
+          </form>
+        </section>
 
-        {paymentRequest && (
-          <section className="mt-6 rounded-xl border border-green-200 bg-white p-5 shadow-sm">
-            <h2 className="text-lg font-semibold text-green-800">
+        {paymentLink && (
+          <section style={styles.card}>
+            <h2 style={styles.sectionTitle}>
               Payment request created
             </h2>
-
-            <p className="mt-2 text-sm text-gray-600">
-              Booking reference: {paymentRequest.bookingReference}
+            <p style={styles.muted}>
+              The payment request has been saved. Share this link with
+              the customer to complete payment.
             </p>
 
-            <p className="mt-1 text-sm text-gray-600">
-              Amount requested: ₹{Number(paymentRequest.amountDue).toFixed(2)}
-            </p>
-
-            <label className="mb-2 mt-4 block text-sm font-medium">
-              Payment link
-            </label>
-            <input
-              readOnly
-              value={paymentLink}
-              className="w-full rounded-lg border border-gray-300 bg-gray-50 px-3 py-2 text-sm"
-            />
+            <div style={styles.paymentLink}>{paymentLink}</div>
 
             <button
               type="button"
+              style={styles.button}
               onClick={copyPaymentLink}
-              className="mt-3 rounded-lg bg-green-700 px-5 py-2 font-medium text-white hover:bg-green-800"
             >
-              Copy payment link
+              {copied ? (
+                <CheckCircle size={17} />
+              ) : (
+                <Copy size={17} />
+              )}
+              {copied ? "Copied" : "Copy link"}
             </button>
-
-            <p className="mt-3 text-xs text-amber-700">
-              This creates the payment request and link record. The customer
-              payment page and Razorpay checkout still need to be implemented
-              before this link can collect payments.
-            </p>
           </section>
         )}
+
+        <section style={styles.card}>
+          <h2 style={styles.sectionTitle}>
+            Booking enquiries ({bookings.length})
+          </h2>
+
+          {loading ? (
+            <p style={styles.muted}>Loading bookings...</p>
+          ) : bookings.length === 0 ? (
+            <p style={styles.muted}>
+              No booking enquiries found.
+            </p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table
+                style={{
+                  width: "100%",
+                  borderCollapse: "collapse",
+                  fontSize: "14px",
+                  textAlign: "left",
+                }}
+              >
+                <thead>
+                  <tr>
+                    {[
+                      "Reference",
+                      "Customer",
+                      "Phone",
+                      "Payment status",
+                      "Quotation",
+                      "Paid",
+                      "Balance",
+                    ].map((heading) => (
+                      <th
+                        key={heading}
+                        style={{
+                          padding: "12px 9px",
+                          borderBottom: "1px solid #e5ebe6",
+                        }}
+                      >
+                        {heading}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {bookings.map((booking) => (
+                    <tr key={booking.id}>
+                      <td style={{ padding: "12px 9px" }}>
+                        {booking.booking_reference}
+                      </td>
+                      <td style={{ padding: "12px 9px" }}>
+                        {booking.name || "—"}
+                      </td>
+                      <td style={{ padding: "12px 9px" }}>
+                        {booking.phone || "—"}
+                      </td>
+                      <td style={{ padding: "12px 9px" }}>
+                        {booking.paymentStatus}
+                      </td>
+                      <td style={{ padding: "12px 9px" }}>
+                        {formatRupees(booking.totalQuotation)}
+                      </td>
+                      <td
+                        style={{
+                          padding: "12px 9px",
+                          color: "#176b4d",
+                        }}
+                      >
+                        {formatRupees(booking.amountPaid)}
+                      </td>
+                      <td
+                        style={{
+                          padding: "12px 9px",
+                          color: "#92520b",
+                        }}
+                      >
+                        {formatRupees(booking.balanceAmount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       </div>
     </main>
   );

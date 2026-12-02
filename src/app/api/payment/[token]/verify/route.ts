@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import Razorpay from "razorpay";
@@ -5,8 +6,66 @@ import {
   createHmac,
   timingSafeEqual,
 } from "node:crypto";
+import { getBookingPaymentSummary } from "@/lib/payment-accounting";
 
 export const runtime = "nodejs";
+
+async function synchronizeBookingPaymentStatus(
+  supabaseAdmin: any,
+  bookingId: number | string
+) {
+  const { data, error: bookingError } = await supabaseAdmin
+    .from("booking_enquiries")
+    .select("id, confirmed_fare, status")
+    .eq("id", bookingId)
+    .single();
+
+  const booking = data as unknown as {
+    id: number | string;
+    confirmed_fare: number | string | null;
+    status: string;
+  } | null;
+
+  if (bookingError || !booking) {
+    console.error("Booking payment status lookup error:", bookingError);
+    throw new Error("Unable to retrieve booking payment status.");
+  }
+
+  // Do not overwrite the booking's trip workflow status.
+  if (
+    booking.status === "Cancelled" ||
+    booking.status === "Trip Completed"
+  ) {
+    return;
+  }
+
+  const quotation = Number(booking.confirmed_fare ?? 0);
+
+  const summary = await getBookingPaymentSummary(
+    supabaseAdmin,
+    String(bookingId),
+    quotation
+  );
+
+  // Use an explicit client type because this project does not
+  // provide generated Supabase database types.
+  const adminClient = supabaseAdmin as any;
+
+  const { error: updateError } = await adminClient
+    .from("booking_enquiries")
+    .update({
+      status: summary.paymentStatus,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", bookingId);
+
+  if (updateError) {
+    console.error("Booking payment status update error:", updateError);
+    throw new Error("Unable to synchronize booking payment status.");
+  }
+
+  return summary;
+}
 
 export async function POST(
   request: NextRequest,
@@ -101,17 +160,12 @@ export async function POST(
     const { data: paymentRequest, error: requestError } =
       await supabaseAdmin
         .from("booking_payment_requests")
-        .select(
-          "id, booking_id, amount_due, currency, status"
-        )
+        .select("id, booking_id, amount_due, currency, status")
         .eq("payment_token", token)
         .maybeSingle();
 
     if (requestError) {
-      console.error(
-        "Payment request lookup error:",
-        requestError
-      );
+      console.error("Payment request lookup error:", requestError);
 
       return NextResponse.json(
         { error: "Unable to retrieve payment request." },
@@ -138,10 +192,7 @@ export async function POST(
         .maybeSingle();
 
     if (transactionError) {
-      console.error(
-        "Payment transaction lookup error:",
-        transactionError
-      );
+      console.error("Payment transaction lookup error:", transactionError);
 
       return NextResponse.json(
         { error: "Unable to retrieve payment order." },
@@ -158,8 +209,7 @@ export async function POST(
 
     // Verify the stored transaction amount and currency.
     if (
-      Number(transaction.amount) !==
-        Number(paymentRequest.amount_due) ||
+      Number(transaction.amount) !== Number(paymentRequest.amount_due) ||
       transaction.currency !== paymentRequest.currency
     ) {
       return NextResponse.json(
@@ -169,9 +219,10 @@ export async function POST(
     }
 
     /*
-     * If this exact transaction was already captured, do not call
-     * Razorpay again. Instead, finish any database state that may
-     * have failed during an earlier attempt.
+     * Recovery path:
+     * If this exact transaction was already captured, repair
+     * the payment request and booking status without calling
+     * Razorpay again.
      */
     if (
       transaction.payment_status === "captured" &&
@@ -179,21 +230,17 @@ export async function POST(
     ) {
       const now = new Date().toISOString();
 
-      const { error: requestUpdateError } =
-        await supabaseAdmin
-          .from("booking_payment_requests")
-          .update({
-            status: "paid",
-            updated_at: now,
-          })
-          .eq("id", paymentRequest.id)
-          .neq("status", "paid");
+      const { error: requestUpdateError } = await supabaseAdmin
+        .from("booking_payment_requests")
+        .update({
+          status: "paid",
+          updated_at: now,
+        })
+        .eq("id", paymentRequest.id)
+        .neq("status", "paid");
 
       if (requestUpdateError) {
-        console.error(
-          "Payment request recovery error:",
-          requestUpdateError
-        );
+        console.error("Payment request recovery error:", requestUpdateError);
 
         return NextResponse.json(
           {
@@ -204,21 +251,19 @@ export async function POST(
         );
       }
 
-      const { error: bookingRecoveryError } =
-        await supabaseAdmin
-          .from("booking_enquiries")
-          .update({
-            status: "Paid",
-            updated_at: now,
-          })
-          .eq("id", paymentRequest.booking_id)
-          .neq("status", "Paid");
-
-      if (bookingRecoveryError) {
-        console.error(
-          "Booking status recovery error:",
-          bookingRecoveryError
+      try {
+        const summary = await synchronizeBookingPaymentStatus(
+          supabaseAdmin,
+          paymentRequest.booking_id
         );
+
+        return NextResponse.json({
+          success: true,
+          message: "Payment has already been verified.",
+          paymentSummary: summary,
+        });
+      } catch (error) {
+        console.error("Booking status recovery error:", error);
 
         return NextResponse.json(
           {
@@ -228,11 +273,6 @@ export async function POST(
           { status: 500 }
         );
       }
-
-      return NextResponse.json({
-        success: true,
-        message: "Payment has already been verified.",
-      });
     }
 
     // A payment request must still be usable.
@@ -249,8 +289,7 @@ export async function POST(
     });
 
     // Fetch the actual payment directly from Razorpay.
-    const razorpayPayment =
-      await razorpay.payments.fetch(paymentId);
+    const razorpayPayment = await razorpay.payments.fetch(paymentId);
 
     if (
       razorpayPayment.order_id !== orderId ||
@@ -260,8 +299,7 @@ export async function POST(
     ) {
       return NextResponse.json(
         {
-          error:
-            "Razorpay payment details do not match the order.",
+          error: "Razorpay payment details do not match the order.",
         },
         { status: 400 }
       );
@@ -291,30 +329,20 @@ export async function POST(
 
     const now = new Date().toISOString();
 
-    /*
-     * Record the captured payment.
-     *
-     * The order ID and transaction ID are already tied to this
-     * payment request, so the update is restricted to this
-     * transaction.
-     */
-    const { error: updateTransactionError } =
-      await supabaseAdmin
-        .from("booking_payment_transactions")
-        .update({
-          razorpay_payment_id: paymentId,
-          razorpay_signature: signature,
-          payment_status: "captured",
-          payment_method: finalPayment.method ?? null,
-          updated_at: now,
-        })
-        .eq("id", transaction.id);
+    // Record the captured payment against this transaction.
+    const { error: updateTransactionError } = await supabaseAdmin
+      .from("booking_payment_transactions")
+      .update({
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signature,
+        payment_status: "captured",
+        payment_method: finalPayment.method ?? null,
+        updated_at: now,
+      })
+      .eq("id", transaction.id);
 
     if (updateTransactionError) {
-      console.error(
-        "Transaction update error:",
-        updateTransactionError
-      );
+      console.error("Transaction update error:", updateTransactionError);
 
       return NextResponse.json(
         {
@@ -325,23 +353,17 @@ export async function POST(
       );
     }
 
-    /*
-     * Mark the payment request as paid.
-     */
-    const { error: updateRequestError } =
-      await supabaseAdmin
-        .from("booking_payment_requests")
-        .update({
-          status: "paid",
-          updated_at: now,
-        })
-        .eq("id", paymentRequest.id);
+    // Mark this individual payment request as paid.
+    const { error: updateRequestError } = await supabaseAdmin
+      .from("booking_payment_requests")
+      .update({
+        status: "paid",
+        updated_at: now,
+      })
+      .eq("id", paymentRequest.id);
 
     if (updateRequestError) {
-      console.error(
-        "Payment request update error:",
-        updateRequestError
-      );
+      console.error("Payment request update error:", updateRequestError);
 
       return NextResponse.json(
         {
@@ -353,26 +375,19 @@ export async function POST(
     }
 
     /*
-     * Independently synchronize the booking.
-     *
-     * This is intentionally not conditional on whether the
-     * payment request was already marked paid. That allows
-     * retries/webhooks to repair a booking that was left behind.
+     * Recalculate the complete booking payment history.
+     * An advance results in Partially Paid; only the full
+     * quotation results in Paid.
      */
-    const { error: bookingUpdateError } =
-      await supabaseAdmin
-        .from("booking_enquiries")
-        .update({
-          status: "Paid",
-          updated_at: now,
-        })
-        .eq("id", paymentRequest.booking_id);
+    let summary;
 
-    if (bookingUpdateError) {
-      console.error(
-        "Booking status update error:",
-        bookingUpdateError
+    try {
+      summary = await synchronizeBookingPaymentStatus(
+        supabaseAdmin,
+        paymentRequest.booking_id
       );
+    } catch (error) {
+      console.error("Booking status synchronization error:", error);
 
       return NextResponse.json(
         {
@@ -386,17 +401,14 @@ export async function POST(
     return NextResponse.json({
       success: true,
       message: "Payment verified successfully.",
+      paymentSummary: summary,
     });
   } catch (error) {
-    console.error(
-      "Razorpay payment verification error:",
-      error
-    );
+    console.error("Razorpay payment verification error:", error);
 
     return NextResponse.json(
       {
-        error:
-          "Unable to verify payment. Please contact support.",
+        error: "Unable to verify payment. Please contact support.",
       },
       { status: 500 }
     );

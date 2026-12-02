@@ -2,6 +2,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import Razorpay from "razorpay";
+import { getBookingPaymentSummary } from "@/lib/payment-accounting";
 
 export const runtime = "nodejs";
 
@@ -44,9 +45,17 @@ export async function POST(
     const { data: payment, error: paymentError } =
       await supabaseAdmin
         .from("booking_payment_requests")
-        .select(
-          "id, booking_reference, currency, amount_due, status, expires_at"
-        )
+        .select(`
+          id,
+          booking_id,
+          booking_reference,
+          currency,
+          amount_due,
+          advance_amount,
+          processing_fee,
+          status,
+          expires_at
+        `)
         .eq("payment_token", token)
         .maybeSingle();
 
@@ -89,7 +98,92 @@ export async function POST(
       );
     }
 
-    const amountInPaise = Math.round(Number(payment.amount_due) * 100);
+    // Load the booking and its confirmed quotation.
+    const { data: booking, error: bookingError } =
+      await supabaseAdmin
+        .from("booking_enquiries")
+        .select("id, confirmed_fare, status")
+        .eq("id", payment.booking_id)
+        .single();
+
+    if (bookingError || !booking) {
+      console.error("Payment booking lookup error:", bookingError);
+      return NextResponse.json(
+        { error: "The booking linked to this payment could not be found." },
+        { status: 404 }
+      );
+    }
+
+    if (
+      booking.status === "Cancelled" ||
+      booking.status === "Trip Completed"
+    ) {
+      return NextResponse.json(
+        { error: "Payment is not available for this booking." },
+        { status: 410 }
+      );
+    }
+
+    // Recalculate the current outstanding fare before using this link.
+    const quotation = Number(booking.confirmed_fare ?? 0);
+
+    if (!Number.isFinite(quotation) || quotation <= 0) {
+      return NextResponse.json(
+        { error: "The booking quotation is invalid." },
+        { status: 409 }
+      );
+    }
+
+    const summary = await getBookingPaymentSummary(
+      supabaseAdmin,
+      String(booking.id),
+      quotation
+    );
+
+    const advanceAmount = Number(payment.advance_amount);
+    const processingFee = Number(payment.processing_fee ?? 0);
+    const amountDue = Number(payment.amount_due);
+
+    if (
+      !Number.isFinite(advanceAmount) ||
+      !Number.isFinite(processingFee) ||
+      !Number.isFinite(amountDue) ||
+      advanceAmount <= 0 ||
+      processingFee < 0 ||
+      amountDue <= 0 ||
+      Math.abs(amountDue - (advanceAmount + processingFee)) > 0.01
+    ) {
+      return NextResponse.json(
+        { error: "The payment request amount is invalid." },
+        { status: 400 }
+      );
+    }
+
+    if (summary.balanceAmount <= 0.01) {
+      return NextResponse.json(
+        {
+          error: "This booking is already fully paid.",
+          paymentStatus: summary.paymentStatus,
+          amountPaid: summary.amountPaid,
+          balanceAmount: summary.balanceAmount,
+        },
+        { status: 409 }
+      );
+    }
+
+    if (advanceAmount > summary.balanceAmount + 0.001) {
+      return NextResponse.json(
+        {
+          error:
+            "This payment link exceeds the remaining booking balance. Please contact the tour operator for an updated payment link.",
+          amountPaid: summary.amountPaid,
+          balanceAmount: summary.balanceAmount,
+        },
+        { status: 409 }
+      );
+    }
+
+    const amountInPaise = Math.round(amountDue * 100);
 
     if (!Number.isSafeInteger(amountInPaise) || amountInPaise <= 0) {
       return NextResponse.json(
@@ -125,7 +219,7 @@ export async function POST(
 
     if (existingTransaction) {
       if (
-        Number(existingTransaction.amount) !== Number(payment.amount_due) ||
+        Number(existingTransaction.amount) !== amountDue ||
         existingTransaction.currency !== payment.currency
       ) {
         return NextResponse.json(
@@ -159,7 +253,7 @@ export async function POST(
         );
       }
 
-      // Reuse the existing order instead of creating another one.
+      // Reuse the existing order only after the balance check above.
       return NextResponse.json({
         success: true,
         order: {
@@ -172,7 +266,7 @@ export async function POST(
       });
     }
 
-    // No existing transaction: create the first Razorpay order.
+    // No existing transaction: create the Razorpay order.
     const order = await razorpay.orders.create({
       amount: amountInPaise,
       currency: payment.currency,
@@ -195,6 +289,7 @@ export async function POST(
 
     if (transactionError) {
       console.error("Payment transaction insert error:", transactionError);
+
       return NextResponse.json(
         {
           error:
@@ -216,6 +311,7 @@ export async function POST(
     });
   } catch (error) {
     console.error("Razorpay order creation error:", error);
+
     return NextResponse.json(
       { error: "Unable to start the payment. Please try again later." },
       { status: 500 }

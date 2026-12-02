@@ -1,6 +1,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { getBookingPaymentSummary } from "@/lib/payment-accounting";
 
 export const runtime = "nodejs";
 
@@ -42,6 +43,12 @@ async function verifyAdmin(request: NextRequest) {
     await userClient.auth.getUser(token);
 
   if (authError || !authData.user) {
+    console.error("Admin token validation failed:", {
+      message: authError?.message,
+      status: authError?.status,
+      hasUser: Boolean(authData.user),
+    });
+
     return {
       error: "Invalid admin session.",
       status: 401,
@@ -64,7 +71,12 @@ async function verifyAdmin(request: NextRequest) {
   };
 }
 
-// GET: Load booking enquiries for the admin payments page.
+function money(value: unknown): number {
+  const parsed = Number(value ?? 0);
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+}
+
+// GET: Load bookings with their payment summaries.
 export async function GET(request: NextRequest) {
   try {
     const auth = await verifyAdmin(request);
@@ -114,15 +126,34 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const bookingsWithPayments = await Promise.all(
+      (bookings ?? []).map(async (booking) => {
+        const summary = await getBookingPaymentSummary(
+          supabaseAdmin,
+          String(booking.id),
+          money(booking.confirmed_fare)
+        );
+
+        return {
+          ...booking,
+          totalQuotation: summary.totalQuotation,
+          amountPaid: summary.amountPaid,
+          balanceAmount: summary.balanceAmount,
+          totalRefunded: summary.totalRefunded,
+          paymentStatus: summary.paymentStatus,
+        };
+      })
+    );
+
     return NextResponse.json({
       success: true,
-      bookings: bookings ?? [],
+      bookings: bookingsWithPayments,
     });
   } catch (error) {
     console.error("Payment bookings API error:", error);
 
     return NextResponse.json(
-      { error: "Unable to load booking enquiries." },
+      { error: "Unable to load booking payment information." },
       { status: 500 }
     );
   }
@@ -178,7 +209,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Initial implementation uses INR.
     const currency = "INR";
 
     const quotation = Number(quotationAmount.toFixed(2));
@@ -197,11 +227,13 @@ export async function POST(request: NextRequest) {
       }
     );
 
-    // Find the booking and its current status.
+    // Find the booking and its current details.
     const { data: booking, error: bookingError } =
       await supabaseAdmin
         .from("booking_enquiries")
-        .select("id, booking_reference, status")
+        .select(
+          "id, booking_reference, status, confirmed_fare"
+        )
         .eq("id", bookingId)
         .single();
 
@@ -212,18 +244,83 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Prevent payment requests for paid, cancelled or completed bookings.
+    // Cancelled and completed bookings cannot receive new payment requests.
     if (
-      booking.status === "Paid" ||
       booking.status === "Cancelled" ||
       booking.status === "Trip Completed"
     ) {
       return NextResponse.json(
         {
           error:
-            "A payment request cannot be created for this booking status.",
+            "A payment request cannot be created for a cancelled or completed booking.",
         },
         { status: 409 }
+      );
+    }
+
+    // Calculate actual payments received, less processed refunds.
+    const existingQuotation = money(booking.confirmed_fare);
+
+    const currentSummary = await getBookingPaymentSummary(
+      supabaseAdmin,
+      String(booking.id),
+      existingQuotation > 0 ? existingQuotation : undefined
+    );
+
+    const amountAlreadyPaid = currentSummary.amountPaid;
+
+    // Once money has been received, do not allow the quotation to change.
+    if (
+      amountAlreadyPaid > 0 &&
+      currentSummary.totalQuotation > 0 &&
+      Math.abs(quotation - currentSummary.totalQuotation) > 0.01
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "The quotation cannot be changed after a payment has been received.",
+          totalQuotation: currentSummary.totalQuotation,
+          amountPaid: amountAlreadyPaid,
+          balanceAmount: currentSummary.balanceAmount,
+        },
+        { status: 409 }
+      );
+    }
+
+    // Use the new quotation for an unpaid booking.
+    const effectiveQuotation =
+      amountAlreadyPaid > 0
+        ? currentSummary.totalQuotation
+        : quotation;
+
+    const remainingBalance = Number(
+      Math.max(0, effectiveQuotation - amountAlreadyPaid).toFixed(2)
+    );
+
+    if (remainingBalance <= 0.01) {
+      return NextResponse.json(
+        {
+          error:
+            "This booking is fully paid. No further payment request is allowed.",
+          totalQuotation: effectiveQuotation,
+          amountPaid: amountAlreadyPaid,
+          balanceAmount: 0,
+          paymentStatus: "Paid",
+        },
+        { status: 409 }
+      );
+    }
+
+    // The advance cannot exceed the outstanding fare balance.
+    if (advance > remainingBalance + 0.001) {
+      return NextResponse.json(
+        {
+         error: `The maximum additional advance payment is ₹${remainingBalance.toFixed(2)}.`,
+          totalQuotation: effectiveQuotation,
+          amountPaid: amountAlreadyPaid,
+          balanceAmount: remainingBalance,
+        },
+        { status: 400 }
       );
     }
 
@@ -259,7 +356,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Create the payment request first.
+    // Create the payment request.
     const { data: paymentRequest, error: insertError } =
       await supabaseAdmin
         .from("booking_payment_requests")
@@ -267,7 +364,7 @@ export async function POST(request: NextRequest) {
           booking_id: booking.id,
           booking_reference: booking.booking_reference,
           currency,
-          quotation_amount: quotation,
+          quotation_amount: effectiveQuotation,
           advance_amount: advance,
           processing_fee: fee,
           amount_due: amountDue,
@@ -285,11 +382,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Update the booking after the payment request is created.
+    // Update the booking quotation and status.
     const { error: updateError } = await supabaseAdmin
       .from("booking_enquiries")
       .update({
-        confirmed_fare: quotation,
+        confirmed_fare: effectiveQuotation,
         status: "Payment Requested",
         updated_at: new Date().toISOString(),
       })
@@ -298,7 +395,6 @@ export async function POST(request: NextRequest) {
     if (updateError) {
       console.error("Booking update error:", updateError);
 
-      // Do not leave an active payment request if the booking update fails.
       await supabaseAdmin
         .from("booking_payment_requests")
         .delete()
@@ -317,6 +413,13 @@ export async function POST(request: NextRequest) {
         bookingReference: paymentRequest.booking_reference,
         paymentToken: paymentRequest.payment_token,
         amountDue: paymentRequest.amount_due,
+      },
+      paymentSummary: {
+        totalQuotation: effectiveQuotation,
+        amountPaid: amountAlreadyPaid,
+        balanceAmount: Number(
+          (remainingBalance - advance).toFixed(2)
+        ),
       },
     });
   } catch (error) {

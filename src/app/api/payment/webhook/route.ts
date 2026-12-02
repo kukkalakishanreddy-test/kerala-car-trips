@@ -2,6 +2,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { getBookingPaymentSummary } from "@/lib/payment-accounting";
 
 export const runtime = "nodejs";
 
@@ -22,6 +23,60 @@ function verifyWebhookSignature(
   }
 
   return timingSafeEqual(expectedBuffer, receivedBuffer);
+}
+
+/**
+ * Recalculate the complete booking payment history.
+ * Preserve trip workflow statuses such as Cancelled and Trip Completed.
+ */
+async function synchronizeBookingPaymentStatus(
+  supabaseAdmin: any,
+  bookingId: number | string
+) {
+  const { data, error: bookingError } = await supabaseAdmin
+    .from("booking_enquiries")
+    .select("id, confirmed_fare, status")
+    .eq("id", bookingId)
+    .single();
+
+  const booking = data as {
+    id: number | string;
+    confirmed_fare: number | string | null;
+    status: string;
+  } | null;
+
+  if (bookingError || !booking) {
+    console.error("Booking payment lookup error:", bookingError);
+    throw new Error("Unable to retrieve booking payment details.");
+  }
+
+  if (
+    booking.status === "Cancelled" ||
+    booking.status === "Trip Completed"
+  ) {
+    return null;
+  }
+
+  const summary = await getBookingPaymentSummary(
+    supabaseAdmin,
+    String(bookingId),
+    Number(booking.confirmed_fare ?? 0)
+  );
+
+  const { error: updateError } = await supabaseAdmin
+    .from("booking_enquiries")
+    .update({
+      status: summary.paymentStatus,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", bookingId);
+
+  if (updateError) {
+    console.error("Booking payment status update error:", updateError);
+    throw new Error("Unable to synchronize booking payment status.");
+  }
+
+  return summary;
 }
 
 export async function POST(request: NextRequest) {
@@ -68,7 +123,9 @@ export async function POST(request: NextRequest) {
 
     const event = payload.event;
 
-    const supabaseAdmin = createClient(
+    // Use an explicit client type because this project does not
+    // provide generated Supabase database types.
+    const supabaseAdmin: any = createClient(
       supabaseUrl,
       serviceKey,
       {
@@ -101,7 +158,9 @@ export async function POST(request: NextRequest) {
       const { data: transaction, error: transactionError } =
         await supabaseAdmin
           .from("booking_payment_transactions")
-          .select("id, amount, currency, payment_status")
+          .select(
+            "id, payment_request_id, amount, currency, payment_status"
+          )
           .eq("razorpay_payment_id", refund.payment_id)
           .maybeSingle();
 
@@ -147,7 +206,7 @@ export async function POST(request: NextRequest) {
       const { data: existingRefund, error: existingRefundError } =
         await supabaseAdmin
           .from("booking_payment_refunds")
-          .select("id")
+          .select("id, amount, refund_status")
           .eq("razorpay_refund_id", refund.id)
           .maybeSingle();
 
@@ -160,14 +219,21 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      if (!existingRefund) {
-        // Calculate existing refunds before inserting.
+      if (
+        !existingRefund ||
+        existingRefund.refund_status !== "processed"
+      ) {
+        // Calculate other processed refunds before recording this one.
         const { data: existingRefunds, error: refundsError } =
           await supabaseAdmin
             .from("booking_payment_refunds")
             .select("amount")
             .eq("transaction_id", transaction.id)
-            .eq("refund_status", "processed");
+            .eq("refund_status", "processed")
+            .neq(
+              "razorpay_refund_id",
+              refund.id
+            );
 
         if (refundsError) {
           console.error("Refund total lookup error:", refundsError);
@@ -179,7 +245,8 @@ export async function POST(request: NextRequest) {
         }
 
         const existingTotal = (existingRefunds ?? []).reduce(
-          (total, item) => total + Number(item.amount),
+          (total: number, item: any) =>
+            total + Number(item.amount ?? 0),
           0
         );
 
@@ -190,30 +257,50 @@ export async function POST(request: NextRequest) {
           );
         }
 
-        // Only insert columns that exist in the actual table.
-        const { error: refundInsertError } = await supabaseAdmin
-          .from("booking_payment_refunds")
-          .insert({
-            transaction_id: transaction.id,
-            razorpay_refund_id: refund.id,
-            amount: refundAmount,
-            refund_status: "processed",
-          });
+        if (existingRefund) {
+          // Update an existing refund record to processed.
+          const { error: refundUpdateError } = await supabaseAdmin
+            .from("booking_payment_refunds")
+            .update({
+              amount: refundAmount,
+              refund_status: "processed",
+            })
+            .eq("id", existingRefund.id);
 
-        if (refundInsertError) {
-          // Handle a duplicate webhook delivery safely.
-          if (refundInsertError.code !== "23505") {
-            console.error("Refund record insert error:", refundInsertError);
+          if (refundUpdateError) {
+            console.error("Refund record update error:", refundUpdateError);
 
             return NextResponse.json(
-              { error: "Unable to record refund." },
+              { error: "Unable to update refund record." },
               { status: 500 }
             );
+          }
+        } else {
+          // Insert this refund only once.
+          const { error: refundInsertError } = await supabaseAdmin
+            .from("booking_payment_refunds")
+            .insert({
+              transaction_id: transaction.id,
+              razorpay_refund_id: refund.id,
+              amount: refundAmount,
+              refund_status: "processed",
+            });
+
+          if (refundInsertError) {
+            // A duplicate webhook delivery may hit the unique constraint.
+            if (refundInsertError.code !== "23505") {
+              console.error("Refund record insert error:", refundInsertError);
+
+              return NextResponse.json(
+                { error: "Unable to record refund." },
+                { status: 500 }
+              );
+            }
           }
         }
       }
 
-      // Recalculate total refunds after insertion or duplicate delivery.
+      // Recalculate total processed refunds.
       const { data: allRefunds, error: allRefundsError } =
         await supabaseAdmin
           .from("booking_payment_refunds")
@@ -231,7 +318,8 @@ export async function POST(request: NextRequest) {
       }
 
       const totalRefunded = (allRefunds ?? []).reduce(
-        (total, item) => total + Number(item.amount),
+        (total: number, item: any) =>
+          total + Number(item.amount ?? 0),
         0
       );
 
@@ -264,12 +352,47 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      return NextResponse.json({
-        success: true,
-        event,
-        paymentStatus,
-        totalRefunded,
-      });
+      // Recalculate the booking's net payment after this refund.
+      try {
+        const { data: paymentRequest, error: requestError } =
+          await supabaseAdmin
+            .from("booking_payment_requests")
+            .select("booking_id")
+            .eq("id", transaction.payment_request_id)
+            .maybeSingle();
+
+        if (requestError || !paymentRequest) {
+          console.error("Refund booking lookup error:", requestError);
+
+          return NextResponse.json(
+            { error: "Unable to find booking for refund." },
+            { status: 500 }
+          );
+        }
+
+        const summary = await synchronizeBookingPaymentStatus(
+          supabaseAdmin,
+          paymentRequest.booking_id
+        );
+
+        return NextResponse.json({
+          success: true,
+          event,
+          paymentStatus,
+          totalRefunded,
+          paymentSummary: summary,
+        });
+      } catch (error) {
+        console.error("Refund booking synchronization error:", error);
+
+        return NextResponse.json(
+          {
+            error:
+              "Refund was recorded but booking payment status could not be synchronized.",
+          },
+          { status: 500 }
+        );
+      }
     }
 
     // --------------------------------------------------
@@ -381,16 +504,15 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const { error: updateTransactionError } =
-      await supabaseAdmin
-        .from("booking_payment_transactions")
-        .update({
-          razorpay_payment_id: payment.id,
-          payment_status: paymentStatus,
-          payment_method: payment.method ?? null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", transaction.id);
+    const { error: updateTransactionError } = await supabaseAdmin
+      .from("booking_payment_transactions")
+      .update({
+        razorpay_payment_id: payment.id,
+        payment_status: paymentStatus,
+        payment_method: payment.method ?? null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", transaction.id);
 
     if (updateTransactionError) {
       console.error(
@@ -405,7 +527,7 @@ export async function POST(request: NextRequest) {
     }
 
     // --------------------------------------------------
-    // CAPTURED PAYMENT: ENSURE BOTH RECORDS ARE PAID
+    // CAPTURED PAYMENT: RECALCULATE BOOKING PAYMENT STATUS
     // --------------------------------------------------
 
     if (paymentStatus === "captured") {
@@ -434,7 +556,7 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // Update the payment request if it is not already paid.
+      // Update this individual payment request.
       if (paymentRequest.status !== "paid") {
         const { error: requestUpdateError } = await supabaseAdmin
           .from("booking_payment_requests")
@@ -454,21 +576,27 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      // Always update the booking, even if the payment request
-      // was already marked as paid by an earlier attempt.
-      const { error: bookingUpdateError } = await supabaseAdmin
-        .from("booking_enquiries")
-        .update({
-          status: "Paid",
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", paymentRequest.booking_id);
+      // Recalculate all captured payments and processed refunds.
+      try {
+        const summary = await synchronizeBookingPaymentStatus(
+          supabaseAdmin,
+          paymentRequest.booking_id
+        );
 
-      if (bookingUpdateError) {
-        console.error("Booking status update error:", bookingUpdateError);
+        return NextResponse.json({
+          success: true,
+          event,
+          paymentStatus,
+          paymentSummary: summary,
+        });
+      } catch (error) {
+        console.error("Booking payment synchronization error:", error);
 
         return NextResponse.json(
-          { error: "Unable to update booking status." },
+          {
+            error:
+              "Payment was recorded but booking payment status could not be synchronized.",
+          },
           { status: 500 }
         );
       }
