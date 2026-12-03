@@ -6,6 +6,9 @@ type PaymentRequest = {
   quotation_amount: number | string | null;
   advance_amount: number | string | null;
   processing_fee: number | string | null;
+  status: string | null;
+  request_type: string | null;
+  description: string | null;
 };
 
 type PaymentTransaction = {
@@ -25,6 +28,8 @@ export type BookingPaymentSummary = {
   amountPaid: number;
   balanceAmount: number;
   totalRefunded: number;
+  pendingAmount: 0;
+  availableToRequest: number;
   paymentStatus: "Unpaid" | "Partially Paid" | "Paid" | "Refunded";
 };
 
@@ -37,6 +42,20 @@ function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+function normalizeStatus(value: unknown): string {
+  return String(value ?? "").trim().toLowerCase();
+}
+
+function isAdditionalCharge(request: PaymentRequest): boolean {
+  return normalizeStatus(request.request_type) === "additional_charge";
+}
+
+function isCancelledOrFailed(request: PaymentRequest): boolean {
+  return ["cancelled", "canceled", "failed"].includes(
+    normalizeStatus(request.status)
+  );
+}
+
 export async function getBookingPaymentSummary(
   supabase: SupabaseClient,
   bookingId: string,
@@ -44,7 +63,9 @@ export async function getBookingPaymentSummary(
 ): Promise<BookingPaymentSummary> {
   const { data: requests, error: requestError } = await supabase
     .from("booking_payment_requests")
-    .select("id, quotation_amount, advance_amount, processing_fee")
+    .select(
+      "id, quotation_amount, advance_amount, processing_fee, status, request_type, description"
+    )
     .eq("booking_id", bookingId);
 
   if (requestError) {
@@ -53,12 +74,52 @@ export async function getBookingPaymentSummary(
 
   const paymentRequests = (requests ?? []) as PaymentRequest[];
 
-  const totalQuotation = roundMoney(
+  // Separate original booking requests from additional charges.
+  const bookingRequests = paymentRequests.filter(
+    (request) => !isAdditionalCharge(request)
+  );
+
+  const additionalChargeRequests = paymentRequests.filter(
+    (request) =>
+      isAdditionalCharge(request) && !isCancelledOrFailed(request)
+  );
+
+  // The original quotation is never increased by changing an
+  // additional-charge payment request.
+  const latestBookingRequest =
+    bookingRequests.length > 0
+      ? bookingRequests[bookingRequests.length - 1]
+      : null;
+
+  const baseQuotation = roundMoney(
     quotationOverride !== undefined
       ? money(quotationOverride)
-      : paymentRequests.length > 0
-        ? money(paymentRequests[paymentRequests.length - 1].quotation_amount)
+      : latestBookingRequest
+        ? money(latestBookingRequest.quotation_amount)
         : 0
+  );
+
+  // Each additional charge increases the total booking quotation.
+  const totalAdditionalCharges = roundMoney(
+    additionalChargeRequests.reduce(
+      (total, request) => total + money(request.advance_amount),
+      0
+    )
+  );
+
+  const totalQuotation = roundMoney(
+    baseQuotation + totalAdditionalCharges
+  );
+
+  // Pending requests reserve their requested fare amounts.
+  const pendingRequestAmount = roundMoney(
+    paymentRequests.reduce((total, request) => {
+      if (normalizeStatus(request.status) !== "pending") {
+        return total;
+      }
+
+      return total + money(request.advance_amount);
+    }, 0)
   );
 
   if (paymentRequests.length === 0) {
@@ -67,6 +128,8 @@ export async function getBookingPaymentSummary(
       amountPaid: 0,
       balanceAmount: totalQuotation,
       totalRefunded: 0,
+      pendingAmount: 0,
+      availableToRequest: totalQuotation,
       paymentStatus: "Unpaid",
     };
   }
@@ -82,11 +145,13 @@ export async function getBookingPaymentSummary(
     throw new Error("Unable to load booking payment transactions.");
   }
 
-  const paymentTransactions = (transactions ?? []) as PaymentTransaction[];
+  const paymentTransactions =
+    (transactions ?? []) as PaymentTransaction[];
 
+  // Include captured payments and payments with processed refunds.
   const eligibleTransactions = paymentTransactions.filter((transaction) =>
     ["captured", "partially_refunded", "refunded"].includes(
-      String(transaction.payment_status ?? "").toLowerCase()
+      normalizeStatus(transaction.payment_status)
     )
   );
 
@@ -110,10 +175,13 @@ export async function getBookingPaymentSummary(
     refunds = (refundRows ?? []) as PaymentRefund[];
   }
 
+  // Sum processed refunds for each transaction.
   const refundsByTransaction = new Map<string, number>();
 
   for (const refund of refunds) {
-    const current = refundsByTransaction.get(refund.transaction_id) ?? 0;
+    const current =
+      refundsByTransaction.get(refund.transaction_id) ?? 0;
+
     refundsByTransaction.set(
       refund.transaction_id,
       current + money(refund.amount)
@@ -124,6 +192,26 @@ export async function getBookingPaymentSummary(
     paymentRequests.map((request) => [request.id, request])
   );
 
+  // Group transaction amounts by payment request to avoid
+  // counting the same payment request multiple times.
+  const transactionTotalsByRequest = new Map<string, number>();
+
+  for (const transaction of eligibleTransactions) {
+    const amount = money(transaction.amount);
+
+    if (amount <= 0) {
+      continue;
+    }
+
+    const current =
+      transactionTotalsByRequest.get(transaction.payment_request_id) ?? 0;
+
+    transactionTotalsByRequest.set(
+      transaction.payment_request_id,
+      current + amount
+    );
+  }
+
   let amountPaid = 0;
   let totalRefunded = 0;
   let grossFarePaid = 0;
@@ -131,45 +219,70 @@ export async function getBookingPaymentSummary(
   for (const transaction of eligibleTransactions) {
     const request = requestsById.get(transaction.payment_request_id);
 
-    if (!request) continue;
-
-    const originalTransactionAmount = money(transaction.amount);
-    const originalFareAmount = money(request.advance_amount);
-    const originalFeeAmount = money(request.processing_fee);
-
-    if (originalTransactionAmount <= 0 || originalFareAmount <= 0) {
+    if (!request) {
       continue;
     }
 
+    const transactionAmount = money(transaction.amount);
+    const requestAdvanceAmount = money(request.advance_amount);
+
+    if (transactionAmount <= 0 || requestAdvanceAmount <= 0) {
+      continue;
+    }
+
+    const totalRequestTransactions =
+      transactionTotalsByRequest.get(transaction.payment_request_id) ?? 0;
+
+    if (totalRequestTransactions <= 0) {
+      continue;
+    }
+
+    // Allocate the request amount proportionally across transactions.
+    const transactionShare = Math.min(
+      1,
+      transactionAmount / totalRequestTransactions
+    );
+
+    const allocatedFareAmount =
+      requestAdvanceAmount * transactionShare;
+
+    // A refund cannot exceed the original transaction amount.
     const transactionRefunded = Math.min(
-      originalTransactionAmount,
+      transactionAmount,
       refundsByTransaction.get(transaction.id) ?? 0
     );
 
     const refundFraction = Math.min(
       1,
-      transactionRefunded / originalTransactionAmount
+      transactionRefunded / transactionAmount
     );
 
-    const fareRefunded = originalFareAmount * refundFraction;
+    const fareRefunded =
+      allocatedFareAmount * refundFraction;
+
     const netFareReceived = Math.max(
       0,
-      originalFareAmount - fareRefunded
+      allocatedFareAmount - fareRefunded
     );
 
-    grossFarePaid += originalFareAmount;
+    grossFarePaid += allocatedFareAmount;
     amountPaid += netFareReceived;
-    totalRefunded += transactionRefunded;
-
-    // Keep the fee allocation explicit for accounting clarity.
-    void originalFeeAmount;
+    totalRefunded += fareRefunded;
   }
 
   amountPaid = roundMoney(amountPaid);
   totalRefunded = roundMoney(totalRefunded);
+  grossFarePaid = roundMoney(grossFarePaid);
 
+  // Outstanding balance includes original fare and additional charges,
+  // less payments actually received after processed refunds.
   const balanceAmount = roundMoney(
     Math.max(0, totalQuotation - amountPaid)
+  );
+
+  // Prevent requesting amounts already reserved by pending requests.
+  const availableToRequest = roundMoney(
+    Math.max(0, balanceAmount - pendingRequestAmount)
   );
 
   let paymentStatus: BookingPaymentSummary["paymentStatus"];
@@ -189,6 +302,8 @@ export async function getBookingPaymentSummary(
     amountPaid,
     balanceAmount,
     totalRefunded,
+    pendingAmount: 0,
+    availableToRequest,
     paymentStatus,
   };
 }

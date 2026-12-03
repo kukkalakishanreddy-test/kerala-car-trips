@@ -1,4 +1,4 @@
-
+﻿
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -413,7 +413,7 @@ export async function POST(request: NextRequest) {
       await supabaseAdmin
         .from("booking_payment_transactions")
         .select(
-          "id, payment_request_id, amount, currency, payment_status"
+          "id, payment_request_id, razorpay_payment_id, amount, currency, payment_status"
         )
         .eq("razorpay_order_id", payment.order_id)
         .maybeSingle();
@@ -491,20 +491,43 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // A captured payment must not be downgraded by an older event.
+    // Never allow a different Razorpay payment ID to replace the one
+    // already associated with this transaction.
     if (
-      transaction.payment_status === "captured" &&
+      transaction.razorpay_payment_id &&
+      transaction.razorpay_payment_id !== payment.id
+    ) {
+      console.error("Webhook payment ID mismatch:", {
+        transactionId: transaction.id,
+        existingPaymentId: transaction.razorpay_payment_id,
+        incomingPaymentId: payment.id,
+        event,
+      });
+
+      return NextResponse.json({
+        success: true,
+        ignored: true,
+        reason: "A different payment ID is already associated with this transaction.",
+        event,
+      });
+    }
+
+    // Older authorization/failure events must not downgrade a captured
+    // or currently capturing transaction.
+    if (
+      (transaction.payment_status === "captured" ||
+        transaction.payment_status === "capturing") &&
       (paymentStatus === "authorized" || paymentStatus === "failed")
     ) {
       return NextResponse.json({
         success: true,
         ignored: true,
-        reason: "Payment is already captured.",
+        reason: "Payment is already captured or being captured.",
         event,
       });
     }
 
-    const { error: updateTransactionError } = await supabaseAdmin
+    const updateBuilder = supabaseAdmin
       .from("booking_payment_transactions")
       .update({
         razorpay_payment_id: payment.id,
@@ -512,7 +535,20 @@ export async function POST(request: NextRequest) {
         payment_method: payment.method ?? null,
         updated_at: new Date().toISOString(),
       })
-      .eq("id", transaction.id);
+      .eq("id", transaction.id)
+      .eq("payment_status", transaction.payment_status);
+
+    const updateQuery = transaction.razorpay_payment_id
+      ? updateBuilder.eq(
+          "razorpay_payment_id",
+          transaction.razorpay_payment_id
+        )
+      : updateBuilder.is("razorpay_payment_id", null);
+
+    const {
+      data: updatedTransaction,
+      error: updateTransactionError,
+    } = await updateQuery.select("id").maybeSingle();
 
     if (updateTransactionError) {
       console.error(
@@ -525,11 +561,59 @@ export async function POST(request: NextRequest) {
         { status: 500 }
       );
     }
-
     // --------------------------------------------------
     // CAPTURED PAYMENT: RECALCULATE BOOKING PAYMENT STATUS
     // --------------------------------------------------
 
+       if (!updatedTransaction) {
+      if (paymentStatus !== "captured") {
+        return NextResponse.json({
+          success: true,
+          ignored: true,
+          reason: "Transaction changed during webhook processing.",
+          event,
+        });
+      }
+
+      // A duplicate captured webhook may arrive after another
+      // webhook already updated this transaction. Verify it.
+      const { data: latestTransaction, error: latestTransactionError } =
+        await supabaseAdmin
+          .from("booking_payment_transactions")
+          .select("id, payment_status, razorpay_payment_id")
+          .eq("id", transaction.id)
+          .maybeSingle();
+
+      if (latestTransactionError) {
+        console.error(
+          "Webhook transaction recovery lookup error:",
+          latestTransactionError
+        );
+
+        return NextResponse.json(
+          { error: "Unable to verify captured transaction." },
+          { status: 500 }
+        );
+      }
+
+      if (
+        !latestTransaction ||
+        latestTransaction.payment_status !== "captured" ||
+        latestTransaction.razorpay_payment_id !== payment.id
+      ) {
+        return NextResponse.json({
+          success: true,
+          ignored: true,
+          reason: "Transaction changed and could not be verified as captured.",
+          event,
+        });
+      }
+
+      console.log(
+        "Recovered duplicate captured webhook:",
+        transaction.id
+      );
+    }
     if (paymentStatus === "captured") {
       const { data: paymentRequest, error: paymentRequestError } =
         await supabaseAdmin
@@ -616,3 +700,8 @@ export async function POST(request: NextRequest) {
     );
   }
 }
+
+
+
+
+

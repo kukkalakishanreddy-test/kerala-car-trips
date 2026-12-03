@@ -11,7 +11,6 @@ export async function GET(
   try {
     const { token } = await context.params;
 
-    // Accept only valid UUID payment tokens.
     const uuidPattern =
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -41,9 +40,18 @@ export async function GET(
 
     const { data: payment, error } = await supabaseAdmin
       .from("booking_payment_requests")
-      .select(
-        "booking_reference, currency, quotation_amount, advance_amount, processing_fee, amount_due, status, expires_at"
-      )
+      .select(`
+        booking_reference,
+        request_type,
+        description,
+        currency,
+        quotation_amount,
+        advance_amount,
+        processing_fee,
+        amount_due,
+        status,
+        expires_at
+      `)
       .eq("payment_token", token)
       .maybeSingle();
 
@@ -84,6 +92,8 @@ export async function GET(
       success: true,
       payment: {
         bookingReference: payment.booking_reference,
+        requestType: payment.request_type || "booking",
+        description: payment.description,
         currency: payment.currency,
         quotationAmount: payment.quotation_amount,
         advanceAmount: payment.advance_amount,

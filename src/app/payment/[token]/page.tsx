@@ -1,18 +1,12 @@
-
 "use client";
 
-import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
-import {
-  CheckCircle2,
-  ShieldCheck,
-  CreditCard,
-  Loader2,
-  AlertCircle,
-} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 
 type PaymentDetails = {
   bookingReference: string;
+  requestType: string;
+  description: string | null;
   currency: string;
   quotationAmount: number;
   advanceAmount: number;
@@ -21,127 +15,92 @@ type PaymentDetails = {
   expiresAt: string | null;
 };
 
-type RazorpayResponse = {
-  razorpay_order_id: string;
-  razorpay_payment_id: string;
-  razorpay_signature: string;
-};
-
-type RazorpayOptions = {
-  key: string;
-  amount: number;
-  currency: string;
-  name: string;
-  description: string;
-  order_id: string;
-  handler: (response: RazorpayResponse) => void;
-  modal: {
-    ondismiss: () => void;
-  };
-  theme: {
-    color: string;
-  };
-};
-
-type RazorpayInstance = {
-  open: () => void;
-  on: (
-    event: string,
-    callback: (response: {
-      error?: { description?: string };
-    }) => void
-  ) => void;
-};
-
 declare global {
   interface Window {
-    Razorpay?: new (
-      options: RazorpayOptions
-    ) => RazorpayInstance;
+    Razorpay: new (options: Record<string, unknown>) => {
+      open: () => void;
+    };
   }
 }
 
-export default function CustomerPaymentPage() {
-  const params = useParams<{ token: string }>();
-  const token = params.token;
+export default function PaymentPage() {
+  const params = useParams();
+  const token = params.token as string;
 
   const [payment, setPayment] = useState<PaymentDetails | null>(null);
   const [loading, setLoading] = useState(true);
   const [paying, setPaying] = useState(false);
-  const [paid, setPaid] = useState(false);
   const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
+  const [success, setSuccess] = useState("");
 
-  useEffect(() => {
-    async function loadPayment() {
-      try {
-        setLoading(true);
-        setError("");
+  const isAdditionalCharge =
+    payment?.requestType === "additional_charge";
 
-        const response = await fetch(
-          `/api/payment/${encodeURIComponent(token)}`,
-          { cache: "no-store" }
-        );
-
-        const result = await response.json();
-
-        if (!response.ok) {
-          throw new Error(
-            result.error || "Unable to load payment details."
-          );
-        }
-
-        setPayment(result.payment);
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Unable to load payment details."
-        );
-      } finally {
-        setLoading(false);
-      }
-    }
-
-    if (token) {
-      loadPayment();
-    }
-  }, [token]);
-
-  const formatAmount = (amount: number) =>
+  const formatMoney = (amount: number) =>
     new Intl.NumberFormat("en-IN", {
       style: "currency",
       currency: payment?.currency || "INR",
       minimumFractionDigits: 2,
     }).format(amount);
 
-  async function handlePayment() {
-    if (paying || paid) return;
-
-    setPaying(true);
-    setError("");
-    setMessage("Preparing secure payment...");
-
+  const loadPayment = useCallback(async () => {
     try {
-      // Load Razorpay Checkout if it is not already loaded.
-      if (!window.Razorpay) {
-        await new Promise<void>((resolve, reject) => {
-          const script = document.createElement("script");
-          script.src = "https://checkout.razorpay.com/v1/checkout.js";
-          script.onload = () => resolve();
-          script.onerror = () =>
-            reject(new Error("Unable to load Razorpay Checkout."));
-          document.body.appendChild(script);
-        });
+      setLoading(true);
+      setError("");
+
+      const response = await fetch(`/api/payment/${token}`, {
+        cache: "no-store",
+      });
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(result.error || "Unable to load payment details.");
       }
 
-      if (!window.Razorpay) {
-        throw new Error("Razorpay Checkout could not be initialized.");
+      setPayment(result.payment);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load payment details."
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (token) {
+      loadPayment();
+    }
+  }, [token, loadPayment]);
+
+  const payNow = async () => {
+    try {
+      setPaying(true);
+      setError("");
+      setSuccess("");
+
+      const scriptLoaded = await new Promise<boolean>((resolve) => {
+        if (window.Razorpay) {
+          resolve(true);
+          return;
+        }
+
+        const script = document.createElement("script");
+        script.src = "https://checkout.razorpay.com/v1/checkout.js";
+        script.onload = () => resolve(true);
+        script.onerror = () => resolve(false);
+        document.body.appendChild(script);
+      });
+
+      if (!scriptLoaded || !window.Razorpay) {
+        throw new Error("Unable to load the payment gateway. Please try again.");
       }
 
-      // Ask our server to create the Razorpay order.
       const orderResponse = await fetch(
-        `/api/payment/${encodeURIComponent(token)}/order`,
+        `/api/payment/${token}/order`,
         {
           method: "POST",
           headers: {
@@ -158,22 +117,26 @@ export default function CustomerPaymentPage() {
         );
       }
 
-      const options: RazorpayOptions = {
+      const checkoutDescription = isAdditionalCharge
+        ? `${payment?.description || "Additional charge"} - ${orderResult.bookingReference}`
+        : `Booking ${orderResult.bookingReference}`;
+
+      const options = {
         key: orderResult.keyId,
         amount: orderResult.order.amount,
-        currency: orderResult.order.currency,
-        name:
-          process.env.NEXT_PUBLIC_BUSINESS_NAME ||
-          "Kerala Car Trips",
-        description: `Booking ${orderResult.bookingReference}`,
+currency: orderResult.order.currency,
+        name: "Kerala Tours",
+        description: checkoutDescription,
         order_id: orderResult.order.id,
 
-        handler: async (response) => {
-          setMessage("Verifying your payment securely...");
-
+        handler: async (response: {
+          razorpay_payment_id: string;
+          razorpay_order_id: string;
+          razorpay_signature: string;
+        }) => {
           try {
             const verifyResponse = await fetch(
-              `/api/payment/${encodeURIComponent(token)}/verify`,
+              `/api/payment/${token}/verify`,
               {
                 method: "POST",
                 headers: {
@@ -187,21 +150,20 @@ export default function CustomerPaymentPage() {
 
             if (!verifyResponse.ok) {
               throw new Error(
-                verifyResult.error ||
-                  "Payment verification could not be completed."
+                verifyResult.error || "Payment verification failed."
               );
             }
 
-            setPaid(true);
-            setMessage("Your payment has been verified successfully.");
+            setSuccess(
+              "Payment successful! Your payment has been verified."
+            );
+
+            await loadPayment();
           } catch (err) {
             setError(
               err instanceof Error
                 ? err.message
-                : "Payment verification failed. Please contact support."
-            );
-            setMessage(
-              "If money was deducted, please do not pay again until the payment is checked."
+                : "Payment verification failed."
             );
           } finally {
             setPaying(false);
@@ -211,211 +173,162 @@ export default function CustomerPaymentPage() {
         modal: {
           ondismiss: () => {
             setPaying(false);
-            setMessage("");
           },
         },
 
         theme: {
-          color: "#176b4d",
+          color: "#0f766e",
         },
       };
 
-      const checkout = new window.Razorpay(options);
-
-      checkout.on("payment.failed", (response) => {
-        setPaying(false);
-        setMessage("");
-        setError(
-          response.error?.description ||
-            "Payment failed. Please try again."
-        );
-      });
-
-      checkout.open();
-      setMessage("");
+      const razorpay = new window.Razorpay(options);
+      razorpay.open();
     } catch (err) {
-      setPaying(false);
-      setMessage("");
       setError(
         err instanceof Error
           ? err.message
           : "Unable to start payment."
       );
+      setPaying(false);
     }
+  };
+
+  if (loading) {
+    return (
+      <main className="min-h-screen flex items-center justify-center p-6">
+        <p>Loading payment details...</p>
+      </main>
+    );
+  }
+
+  if (error && !payment) {
+    return (
+      <main className="min-h-screen flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-xl border p-6 text-center">
+          <h1 className="text-xl font-semibold mb-3">
+            Payment link unavailable
+          </h1>
+          <p className="text-red-600">{error}</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (!payment) {
+    return null;
   }
 
   return (
-    <main className="min-h-screen bg-[#f7f8f2] px-4 py-10 sm:py-16">
-      <div className="mx-auto max-w-xl">
-        <div className="mb-8 text-center">
-          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#176b4d] text-white">
-            <CreditCard size={27} />
-          </div>
-
-          <h1 className="text-3xl font-bold text-[#132d27]">
-            Secure Payment
+    <main className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
+      <div className="w-full max-w-lg rounded-2xl bg-white shadow-lg border p-6 sm:p-8">
+        <div className="text-center mb-7">
+          <h1 className="text-2xl font-bold text-gray-900">
+            {isAdditionalCharge
+              ? "Additional charge payment"
+              : "Complete your booking payment"}
           </h1>
 
-          <p className="mt-2 text-sm text-[#63746d]">
-            Complete your Kerala trip booking payment
+          <p className="text-sm text-gray-500 mt-2">
+            Booking reference:{" "}
+            <span className="font-semibold text-gray-800">
+              {payment.bookingReference}
+            </span>
           </p>
         </div>
 
-        <div className="overflow-hidden rounded-2xl border border-[#e4e9e1] bg-white shadow-sm">
-          <div className="border-b border-[#e4e9e1] px-6 py-5">
-            <p className="text-sm text-[#63746d]">
-              Booking reference
-            </p>
+        <div className="space-y-4">
+          {isAdditionalCharge ? (
+            <>
+              <div className="rounded-xl bg-teal-50 border border-teal-100 p-4">
+                <p className="text-sm text-gray-500 mb-1">
+                  Charge description
+                </p>
+                <p className="font-semibold text-gray-900">
+                  {payment.description || "Additional charge"}
+                </p>
+              </div>
 
-            {loading ? (
-              <div className="mt-2 h-6 w-40 animate-pulse rounded bg-gray-100" />
-            ) : (
-              <p className="mt-1 text-xl font-bold text-[#176b4d]">
-                {payment?.bookingReference || "Unavailable"}
-              </p>
-            )}
+              <div className="flex justify-between gap-4">
+                <span className="text-gray-600">
+                  Additional charge
+                </span>
+                <span className="font-semibold">
+                  {formatMoney(payment.advanceAmount)}
+                </span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex justify-between gap-4">
+                <span className="text-gray-600">
+                  Total trip quotation
+                </span>
+                <span className="font-semibold">
+                  {formatMoney(payment.quotationAmount)}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-4">
+                <span className="text-gray-600">
+                  Advance payment
+                </span>
+                <span className="font-semibold">
+                  {formatMoney(payment.advanceAmount)}
+                </span>
+              </div>
+            </>
+          )}
+
+          <div className="flex justify-between gap-4">
+            <span className="text-gray-600">
+              Processing fee
+            </span>
+            <span className="font-semibold">
+              {formatMoney(payment.processingFee)}
+            </span>
           </div>
 
-          <div className="p-6">
-            {loading ? (
-              <div className="flex flex-col items-center py-12 text-[#63746d]">
-                <Loader2 className="mb-3 animate-spin" size={30} />
-                <p>Loading payment details...</p>
-              </div>
-            ) : error && !payment ? (
-              <div className="rounded-xl bg-red-50 p-5 text-center">
-                <AlertCircle
-                  className="mx-auto mb-3 text-red-600"
-                  size={32}
-                />
-                <p className="font-semibold text-red-700">
-                  Payment link unavailable
-                </p>
-                <p className="mt-2 text-sm text-red-600">
-                  {error}
-                </p>
-              </div>
-            ) : payment ? (
-              <>
-                {paid ? (
-                  <div className="mb-6 rounded-xl bg-green-50 p-5 text-center">
-                    <CheckCircle2
-                      className="mx-auto mb-3 text-green-600"
-                      size={42}
-                    />
-                    <h2 className="text-xl font-bold text-green-800">
-                      Payment Successful!
-                    </h2>
-                    <p className="mt-2 text-sm text-green-700">
-                      Your payment has been verified. Thank you for
-                      booking with Kerala Car Trips.
-                    </p>
-                  </div>
-                ) : (
-                  <>
-                    <h2 className="mb-5 text-lg font-bold text-[#132d27]">
-                      Payment summary
-                    </h2>
-
-                    <div className="space-y-4 text-sm">
-                      <div className="flex justify-between gap-4">
-                        <span className="text-[#63746d]">
-                          Total trip quotation
-                        </span>
-                        <span className="font-semibold text-[#132d27]">
-                          {formatAmount(payment.quotationAmount)}
-                        </span>
-                      </div>
-
-                      <div className="flex justify-between gap-4">
-                        <span className="text-[#63746d]">
-                          Advance payment
-                        </span>
-                        <span className="font-semibold text-[#132d27]">
-                          {formatAmount(payment.advanceAmount)}
-                        </span>
-                      </div>
-
-                      <div className="flex justify-between gap-4">
-                        <span className="text-[#63746d]">
-                          Processing fee
-                        </span>
-                        <span className="font-semibold text-[#132d27]">
-                          {formatAmount(payment.processingFee)}
-                        </span>
-                      </div>
-
-                      <div className="border-t border-dashed border-[#e4e9e1] pt-4">
-                        <div className="flex items-center justify-between gap-4">
-                          <span className="font-bold text-[#132d27]">
-                            Total payable now
-                          </span>
-                          <span className="text-2xl font-bold text-[#176b4d]">
-                            {formatAmount(payment.amountDue)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="mt-7 rounded-xl bg-[#f2f8f3] p-4">
-                      <div className="flex gap-3">
-                        <ShieldCheck
-                          className="shrink-0 text-[#176b4d]"
-                          size={23}
-                        />
-                        <div>
-                          <p className="font-semibold text-[#176b4d]">
-                            Secure payment
-                          </p>
-                          <p className="mt-1 text-xs leading-5 text-[#63746d]">
-                            Your payment will be processed securely
-                            through Razorpay.
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handlePayment}
-                      disabled={paying}
-                      className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-[#176b4d] px-5 py-4 font-bold text-white transition hover:bg-[#104c38] disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {paying ? (
-                        <>
-                          <Loader2 size={20} className="animate-spin" />
-                          Processing...
-                        </>
-                      ) : (
-                        <>
-                          <CreditCard size={20} />
-                          Pay {formatAmount(payment.amountDue)}
-                        </>
-                      )}
-                    </button>
-                  </>
-                )}
-
-                {error && (
-                  <div className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">
-                    {error}
-                  </div>
-                )}
-
-                {message && (
-                  <p className="mt-4 text-center text-sm text-[#63746d]">
-                    {message}
-                  </p>
-                )}
-              </>
-            ) : null}
+          <div className="border-t pt-4 flex justify-between gap-4">
+            <span className="font-bold text-gray-900">
+              Total payable now
+            </span>
+            <span className="font-bold text-xl text-teal-700">
+              {formatMoney(payment.amountDue)}
+            </span>
           </div>
         </div>
 
-        <div className="mt-6 flex items-center justify-center gap-2 text-xs text-[#63746d]">
-          <CheckCircle2 size={15} />
-          Kerala Car Trips
-        </div>
+        {payment.expiresAt && (
+          <p className="text-xs text-gray-500 mt-5 text-center">
+            Payment link expires:{" "}
+            {new Date(payment.expiresAt).toLocaleString("en-IN")}
+          </p>
+        )}
+
+        {error && (
+          <div className="mt-5 rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
+            {error}
+          </div>
+        )}
+
+        {success && (
+          <div className="mt-5 rounded-lg bg-green-50 border border-green-200 p-3 text-sm text-green-700">
+            {success}
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={payNow}
+          disabled={paying}
+          className="w-full mt-7 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white font-semibold py-3 px-4 transition"
+        >
+          {paying ? "Processing..." : "Pay securely now"}
+        </button>
+
+        <p className="text-xs text-center text-gray-400 mt-4">
+          Secure payment powered by Razorpay.
+        </p>
       </div>
     </main>
   );

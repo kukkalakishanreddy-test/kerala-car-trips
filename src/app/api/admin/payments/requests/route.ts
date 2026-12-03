@@ -1,32 +1,24 @@
-
+﻿
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getBookingPaymentSummary } from "@/lib/payment-accounting";
 
 export const runtime = "nodejs";
 
-// Verify that the request comes from an authenticated admin.
 async function verifyAdmin(request: NextRequest) {
   const authorization = request.headers.get("authorization");
 
   if (!authorization?.startsWith("Bearer ")) {
-    return {
-      error: "Admin authentication required.",
-      status: 401,
-    };
+    return { error: "Admin authentication required.", status: 401 };
   }
 
   const token = authorization.slice(7);
-
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
   if (!supabaseUrl || !anonKey || !serviceKey) {
-    return {
-      error: "Server configuration is incomplete.",
-      status: 500,
-    };
+    return { error: "Server configuration is incomplete.", status: 500 };
   }
 
   const userClient = createClient(supabaseUrl, anonKey, {
@@ -49,10 +41,7 @@ async function verifyAdmin(request: NextRequest) {
       hasUser: Boolean(authData.user),
     });
 
-    return {
-      error: "Invalid admin session.",
-      status: 401,
-    };
+    return { error: "Invalid admin session.", status: 401 };
   }
 
   const { data: isAdmin, error: adminError } =
@@ -65,10 +54,7 @@ async function verifyAdmin(request: NextRequest) {
     };
   }
 
-  return {
-    supabaseUrl,
-    serviceKey,
-  };
+  return { supabaseUrl, serviceKey };
 }
 
 function money(value: unknown): number {
@@ -76,7 +62,20 @@ function money(value: unknown): number {
   return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
 }
 
-// GET: Load bookings with their payment summaries.
+function roundMoney(value: number): number {
+  return Number(value.toFixed(2));
+}
+
+function createAdminClient(supabaseUrl: string, serviceKey: string) {
+  return createClient(supabaseUrl, serviceKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  });
+}
+
+// GET: Load bookings, payment summaries and saved payment links.
 export async function GET(request: NextRequest) {
   try {
     const auth = await verifyAdmin(request);
@@ -88,15 +87,9 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const supabaseAdmin = createClient(
+    const supabaseAdmin = createAdminClient(
       auth.supabaseUrl,
-      auth.serviceKey,
-      {
-        auth: {
-          autoRefreshToken: false,
-          persistSession: false,
-        },
-      }
+      auth.serviceKey
     );
 
     const { data: bookings, error } = await supabaseAdmin
@@ -139,15 +132,45 @@ export async function GET(request: NextRequest) {
           totalQuotation: summary.totalQuotation,
           amountPaid: summary.amountPaid,
           balanceAmount: summary.balanceAmount,
+          pendingAmount: summary.pendingAmount,
+          availableToRequest: summary.availableToRequest,
           totalRefunded: summary.totalRefunded,
           paymentStatus: summary.paymentStatus,
         };
       })
     );
 
+    const { data: paymentRequests, error: requestsError } =
+      await supabaseAdmin
+        .from("booking_payment_requests")
+        .select(`
+          id,
+          booking_id,
+          booking_reference,
+          request_type,
+          description,
+          quotation_amount,
+          advance_amount,
+          processing_fee,
+          amount_due,
+          status,
+          payment_token
+        `)
+        .order("id", { ascending: false });
+
+    if (requestsError) {
+      console.error("Payment requests loading error:", requestsError);
+
+      return NextResponse.json(
+        { error: "Unable to load saved payment requests." },
+        { status: 500 }
+      );
+    }
+
     return NextResponse.json({
       success: true,
       bookings: bookingsWithPayments,
+      paymentRequests: paymentRequests ?? [],
     });
   } catch (error) {
     console.error("Payment bookings API error:", error);
@@ -159,7 +182,8 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// POST: Create a payment request for a selected booking.
+
+// POST: Create a payment request atomically using the database booking lock.
 export async function POST(request: NextRequest) {
   try {
     const auth = await verifyAdmin(request);
@@ -173,6 +197,9 @@ export async function POST(request: NextRequest) {
 
     let body: {
       bookingId?: unknown;
+      requestType?: unknown;
+      description?: unknown;
+      chargeAmount?: unknown;
       quotationAmount?: unknown;
       advanceAmount?: unknown;
       processingFee?: unknown;
@@ -188,193 +215,92 @@ export async function POST(request: NextRequest) {
     }
 
     const bookingId = Number(body.bookingId);
-    const quotationAmount = Number(body.quotationAmount);
-    const advanceAmount = Number(body.advanceAmount);
-    const processingFee = Number(body.processingFee ?? 0);
 
-    if (
-      !Number.isSafeInteger(bookingId) ||
-      bookingId < 1 ||
-      !Number.isFinite(quotationAmount) ||
-      !Number.isFinite(advanceAmount) ||
-      !Number.isFinite(processingFee) ||
-      quotationAmount <= 0 ||
-      advanceAmount <= 0 ||
-      advanceAmount > quotationAmount ||
-      processingFee < 0
-    ) {
+    if (!Number.isSafeInteger(bookingId) || bookingId < 1) {
       return NextResponse.json(
-        { error: "Please enter valid payment amounts." },
+        { error: "Please select a valid booking." },
         { status: 400 }
       );
     }
 
-    const currency = "INR";
+    const requestType =
+      body.requestType === "additional_charge"
+        ? "additional_charge"
+        : "booking";
 
-    const quotation = Number(quotationAmount.toFixed(2));
-    const advance = Number(advanceAmount.toFixed(2));
-    const fee = Number(processingFee.toFixed(2));
-    const amountDue = Number((advance + fee).toFixed(2));
+    const processingFee = Number(body.processingFee ?? 0);
 
-    const supabaseAdmin = createClient(
+    let quotationAmount: number | null = null;
+    let advanceAmount: number;
+    let description: string | null = null;
+
+    if (requestType === "additional_charge") {
+      description = String(body.description ?? "").trim();
+      advanceAmount = Number(body.chargeAmount);
+
+      if (
+        !description ||
+        description.length > 250 ||
+        !Number.isFinite(advanceAmount) ||
+        advanceAmount <= 0 ||
+        !Number.isFinite(processingFee) ||
+        processingFee < 0
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "Enter a valid charge description and amount. The description must be 250 characters or fewer.",
+          },
+          { status: 400 }
+        );
+      }
+    } else {
+      quotationAmount = Number(body.quotationAmount);
+      advanceAmount = Number(body.advanceAmount);
+
+      if (
+        !Number.isFinite(quotationAmount) ||
+        !Number.isFinite(advanceAmount) ||
+        !Number.isFinite(processingFee) ||
+        quotationAmount <= 0 ||
+        advanceAmount <= 0 ||
+        advanceAmount > quotationAmount ||
+        processingFee < 0
+      ) {
+        return NextResponse.json(
+          { error: "Please enter valid payment amounts." },
+          { status: 400 }
+        );
+      }
+    }
+
+    const roundMoney = (value: number) =>
+      Math.round((value + Number.EPSILON) * 100) / 100;
+
+    const supabaseAdmin = createAdminClient(
       auth.supabaseUrl,
-      auth.serviceKey,
+      auth.serviceKey
+    );
+
+    // The database function locks the booking, checks the balance,
+    // and inserts the payment request in one atomic transaction.
+    const { data, error } = await supabaseAdmin.rpc(
+      "create_booking_payment_request_atomic",
       {
-        auth: {
-          autoRefreshToken: false,
-          persistSession: false,
-        },
+        p_booking_id: bookingId,
+        p_request_type: requestType,
+        p_description: description,
+        p_quotation_amount:
+          quotationAmount === null
+            ? null
+            : roundMoney(quotationAmount),
+        p_advance_amount: roundMoney(advanceAmount),
+        p_processing_fee: roundMoney(processingFee),
       }
     );
 
-    // Find the booking and its current details.
-    const { data: booking, error: bookingError } =
-      await supabaseAdmin
-        .from("booking_enquiries")
-        .select(
-          "id, booking_reference, status, confirmed_fare"
-        )
-        .eq("id", bookingId)
-        .single();
-
-    if (bookingError || !booking) {
-      return NextResponse.json(
-        { error: "Booking not found." },
-        { status: 404 }
-      );
-    }
-
-    // Cancelled and completed bookings cannot receive new payment requests.
-    if (
-      booking.status === "Cancelled" ||
-      booking.status === "Trip Completed"
-    ) {
-      return NextResponse.json(
-        {
-          error:
-            "A payment request cannot be created for a cancelled or completed booking.",
-        },
-        { status: 409 }
-      );
-    }
-
-    // Calculate actual payments received, less processed refunds.
-    const existingQuotation = money(booking.confirmed_fare);
-
-    const currentSummary = await getBookingPaymentSummary(
-      supabaseAdmin,
-      String(booking.id),
-      existingQuotation > 0 ? existingQuotation : undefined
-    );
-
-    const amountAlreadyPaid = currentSummary.amountPaid;
-
-    // Once money has been received, do not allow the quotation to change.
-    if (
-      amountAlreadyPaid > 0 &&
-      currentSummary.totalQuotation > 0 &&
-      Math.abs(quotation - currentSummary.totalQuotation) > 0.01
-    ) {
-      return NextResponse.json(
-        {
-          error:
-            "The quotation cannot be changed after a payment has been received.",
-          totalQuotation: currentSummary.totalQuotation,
-          amountPaid: amountAlreadyPaid,
-          balanceAmount: currentSummary.balanceAmount,
-        },
-        { status: 409 }
-      );
-    }
-
-    // Use the new quotation for an unpaid booking.
-    const effectiveQuotation =
-      amountAlreadyPaid > 0
-        ? currentSummary.totalQuotation
-        : quotation;
-
-    const remainingBalance = Number(
-      Math.max(0, effectiveQuotation - amountAlreadyPaid).toFixed(2)
-    );
-
-    if (remainingBalance <= 0.01) {
-      return NextResponse.json(
-        {
-          error:
-            "This booking is fully paid. No further payment request is allowed.",
-          totalQuotation: effectiveQuotation,
-          amountPaid: amountAlreadyPaid,
-          balanceAmount: 0,
-          paymentStatus: "Paid",
-        },
-        { status: 409 }
-      );
-    }
-
-    // The advance cannot exceed the outstanding fare balance.
-    if (advance > remainingBalance + 0.001) {
-      return NextResponse.json(
-        {
-         error: `The maximum additional advance payment is ₹${remainingBalance.toFixed(2)}.`,
-          totalQuotation: effectiveQuotation,
-          amountPaid: amountAlreadyPaid,
-          balanceAmount: remainingBalance,
-        },
-        { status: 400 }
-      );
-    }
-
-    // Prevent another active payment request for the same booking.
-    const { data: existingRequest, error: existingRequestError } =
-      await supabaseAdmin
-        .from("booking_payment_requests")
-        .select("id")
-        .eq("booking_id", booking.id)
-        .eq("status", "pending")
-        .limit(1)
-        .maybeSingle();
-
-    if (existingRequestError) {
-      console.error(
-        "Existing payment request lookup error:",
-        existingRequestError
-      );
-
-      return NextResponse.json(
-        { error: "Unable to check existing payment requests." },
-        { status: 500 }
-      );
-    }
-
-    if (existingRequest) {
-      return NextResponse.json(
-        {
-          error:
-            "An active payment request already exists for this booking.",
-        },
-        { status: 409 }
-      );
-    }
-
-    // Create the payment request.
-    const { data: paymentRequest, error: insertError } =
-      await supabaseAdmin
-        .from("booking_payment_requests")
-        .insert({
-          booking_id: booking.id,
-          booking_reference: booking.booking_reference,
-          currency,
-          quotation_amount: effectiveQuotation,
-          advance_amount: advance,
-          processing_fee: fee,
-          amount_due: amountDue,
-          status: "pending",
-        })
-        .select("id, booking_reference, payment_token, amount_due")
-        .single();
-
-    if (insertError || !paymentRequest) {
-      console.error("Payment request error:", insertError);
+    if (error) {
+      console.error("Atomic payment request error:", error);
 
       return NextResponse.json(
         { error: "Unable to create the payment request." },
@@ -382,46 +308,22 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Update the booking quotation and status.
-    const { error: updateError } = await supabaseAdmin
-      .from("booking_enquiries")
-      .update({
-        confirmed_fare: effectiveQuotation,
-        status: "Payment Requested",
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", bookingId);
-
-    if (updateError) {
-      console.error("Booking update error:", updateError);
-
-      await supabaseAdmin
-        .from("booking_payment_requests")
-        .delete()
-        .eq("id", paymentRequest.id);
+    if (!data || data.success !== true) {
+      const status = Number(data?.status) || 400;
 
       return NextResponse.json(
-        { error: "Unable to update the booking quotation." },
-        { status: 500 }
+        {
+          error: data?.error || "Unable to create the payment request.",
+          availableToRequest: data?.availableToRequest,
+          totalQuotation: data?.totalQuotation,
+          amountPaid: data?.amountPaid,
+          balanceAmount: data?.balanceAmount,
+        },
+        { status }
       );
     }
 
-    return NextResponse.json({
-      success: true,
-      paymentRequest: {
-        id: paymentRequest.id,
-        bookingReference: paymentRequest.booking_reference,
-        paymentToken: paymentRequest.payment_token,
-        amountDue: paymentRequest.amount_due,
-      },
-      paymentSummary: {
-        totalQuotation: effectiveQuotation,
-        amountPaid: amountAlreadyPaid,
-        balanceAmount: Number(
-          (remainingBalance - advance).toFixed(2)
-        ),
-      },
-    });
+    return NextResponse.json(data);
   } catch (error) {
     console.error("Payment request API error:", error);
 
@@ -431,3 +333,4 @@ export async function POST(request: NextRequest) {
     );
   }
 }
+

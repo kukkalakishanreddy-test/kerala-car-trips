@@ -47,8 +47,6 @@ async function synchronizeBookingPaymentStatus(
     quotation
   );
 
-  // Use an explicit client type because this project does not
-  // provide generated Supabase database types.
   const adminClient = supabaseAdmin as any;
 
   const { error: updateError } = await adminClient
@@ -219,6 +217,29 @@ export async function POST(
     }
 
     /*
+     * Never allow a different Razorpay payment ID to replace
+     * the payment already associated with this transaction.
+     */
+    if (
+      transaction.razorpay_payment_id &&
+      transaction.razorpay_payment_id !== paymentId
+    ) {
+      console.error("Payment ID mismatch:", {
+        transactionId: transaction.id,
+        existingPaymentId: transaction.razorpay_payment_id,
+        incomingPaymentId: paymentId,
+      });
+
+      return NextResponse.json(
+        {
+          error:
+            "A different payment is already associated with this transaction. Please contact support.",
+        },
+        { status: 409 }
+      );
+    }
+
+    /*
      * Recovery path:
      * If this exact transaction was already captured, repair
      * the payment request and booking status without calling
@@ -305,32 +326,34 @@ export async function POST(
       );
     }
 
-    let finalPayment = razorpayPayment;
-
-    // Capture an authorized payment if automatic capture
-    // has not already happened.
-    if (razorpayPayment.status === "authorized") {
-      finalPayment = await razorpay.payments.capture(
-        paymentId,
-        Number(razorpayPayment.amount),
-        razorpayPayment.currency
-      );
-    }
-
-    if (finalPayment.status !== "captured") {
+    /*
+     * AUTOMATIC CAPTURE
+     *
+     * Razorpay handles capture according to the account's
+     * Automatic Capture settings. Never manually capture here.
+     */
+    if (razorpayPayment.status !== "captured") {
       return NextResponse.json(
         {
-          error:
-            "Payment has not been captured yet. Please contact support if money was deducted.",
+          success: false,
+          pending: razorpayPayment.status === "authorized",
+          message:
+            razorpayPayment.status === "authorized"
+              ? "Your payment is authorised and awaiting automatic capture. Please do not pay again. Check the payment status shortly."
+              : "Payment has not been captured. Please check the payment status or contact support.",
         },
         { status: 409 }
       );
     }
 
+    const finalPayment = razorpayPayment;
     const now = new Date().toISOString();
 
-    // Record the captured payment against this transaction.
-    const { error: updateTransactionError } = await supabaseAdmin
+    /*
+     * Finalize only the transaction associated with this
+     * Razorpay payment ID.
+     */
+    const updateBuilder = supabaseAdmin
       .from("booking_payment_transactions")
       .update({
         razorpay_payment_id: paymentId,
@@ -339,7 +362,17 @@ export async function POST(
         payment_method: finalPayment.method ?? null,
         updated_at: now,
       })
-      .eq("id", transaction.id);
+      .eq("id", transaction.id)
+      .in("payment_status", ["created", "authorized", "capturing"]);
+
+    const updateQuery = transaction.razorpay_payment_id
+      ? updateBuilder.eq("razorpay_payment_id", paymentId)
+      : updateBuilder.is("razorpay_payment_id", null);
+
+    const {
+      data: updatedTransaction,
+      error: updateTransactionError,
+    } = await updateQuery.select("id").maybeSingle();
 
     if (updateTransactionError) {
       console.error("Transaction update error:", updateTransactionError);
@@ -351,6 +384,41 @@ export async function POST(
         },
         { status: 500 }
       );
+    }
+
+    /*
+     * A webhook may have finalized the same captured payment
+     * before this verification request updated the transaction.
+     */
+    if (!updatedTransaction) {
+      const {
+        data: latestTransaction,
+        error: latestTransactionError,
+      } = await supabaseAdmin
+        .from("booking_payment_transactions")
+        .select("payment_status, razorpay_payment_id")
+        .eq("id", transaction.id)
+        .maybeSingle();
+
+      if (
+        latestTransactionError ||
+        latestTransaction?.payment_status !== "captured" ||
+        latestTransaction?.razorpay_payment_id !== paymentId
+      ) {
+        console.error("Transaction finalization conflict:", {
+          transactionId: transaction.id,
+          latestTransaction,
+          latestTransactionError,
+        });
+
+        return NextResponse.json(
+          {
+            error:
+              "Payment was captured but its transaction status needs reconciliation. Please contact support.",
+          },
+          { status: 500 }
+        );
+      }
     }
 
     // Mark this individual payment request as paid.
